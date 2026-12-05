@@ -54,6 +54,7 @@ if(WIN32)
         "${CEF_BINARY_DIR}/libcef.lib"
         ${SDL2_LIBRARIES}
         OpenGL::GL
+        ws2_32
     )
 
     COPY_FILES(MinimalCefWorkspace "${CEF_BINARY_FILES}" "${CEF_BINARY_DIR}" "$<TARGET_FILE_DIR:MinimalCefWorkspace>")

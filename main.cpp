@@ -4,6 +4,8 @@
 #include <sstream>
 #include <fstream>
 #include <mutex>
+#include <thread>
+#include <atomic>
 #include <algorithm>
 #include <cstring>
 #include <cstdio>
@@ -16,45 +18,59 @@
 #include <SDL_opengl.h>
 
 #ifdef _WIN32
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #include <windows.h>
+using sock_t = SOCKET;
+#define CLOSE_SOCK closesocket
+#define INVALID_SOCK INVALID_SOCKET
+#else
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <unistd.h>
+using sock_t = int;
+#define CLOSE_SOCK close
+#define INVALID_SOCK (-1)
 #endif
 
 #include "include/cef_app.h"
 #include "include/cef_client.h"
 #include "include/cef_render_handler.h"
 #include "include/cef_life_span_handler.h"
-#include "include/cef_display_handler.h"
 #include "include/cef_load_handler.h"
-#include "include/cef_parser.h"
 #include "include/wrapper/cef_helpers.h"
 
-const int header_drag_h = 18;
-const int corner_resize = 14;
-
-std::mutex state_mtx;
-bool start_workspace = false;
-std::vector<std::string> target_urls;
-int file_picker_idx = -1;
-int paste_target_idx = -1;
-
-struct app_settings {
-    std::string mode = "menu";
-    std::string config_url = "";
-    std::string background = "background.png";
-    int width = 1360;
-    int height = 840;
-    std::vector<std::string> raw_windows;
+struct item_spec {
+    std::string type;
+    int x = 0;
+    int y = 0;
+    int w = 400;
+    int h = 300;
+    std::string target;
 };
 
+struct app_settings {
+    int port = 8080;
+    int width = 1360;
+    int height = 840;
+    std::string background = "background.png";
+    std::vector<item_spec> items;
+};
+
+std::mutex state_mtx;
+app_settings global_cfg;
+bool reload_requested = false;
+std::atomic<bool> server_running{true};
+
 std::string
-escape_js(const std::string& s)
+escape_json(const std::string& s)
 {
     std::string res;
     for (char c : s) {
         if (c == '\\') res += "\\\\";
-        else if (c == '\'') res += "\\'";
-        else if (c == '\"') res += "\\\"";
-        else if (c != '\n' && c != '\r') res += c;
+        else if (c == '"') res += "\\\"";
+        else if (c == '\n') res += "\\n";
+        else if (c != '\r') res += c;
     }
     return res;
 }
@@ -83,21 +99,30 @@ url_decode(const std::string& str)
 }
 
 std::string
-format_url(const std::string& raw)
+resolve_path(const std::string& base_dir, const std::string& raw)
 {
-    std::string decoded = url_decode(raw);
-    size_t sep = decoded.find("::");
-    std::string mode = (sep != std::string::npos) ? decoded.substr(0, sep) : "url";
-    std::string val  = (sep != std::string::npos) ? decoded.substr(sep + 2) : decoded;
+    std::string p = raw;
+    for (char& c : p) {
+        if (c == '\\') c = '/';
+    }
+    if (p.empty()) return base_dir;
+    if (p[0] == '/' || (p.size() > 1 && p[1] == ':')) return p;
+    return base_dir + p;
+}
 
+std::string
+format_cef_url(const std::string& base_dir, const std::string& type, const std::string& raw)
+{
+    std::string val = raw;
     for (char& c : val) {
         if (c == '\\') c = '/';
     }
 
-    if (mode == "file") {
+    if (type == "file") {
         if (val.rfind("file://", 0) == 0) return val;
-        if (!val.empty() && val[0] == '/') return "file://" + val;
-        return "file:///" + val;
+        std::string full = resolve_path(base_dir, val);
+        if (!full.empty() && full[0] == '/') return "file://" + full;
+        return "file:///" + full;
     }
 
     if (val.rfind("http://", 0) == 0 || val.rfind("https://", 0) == 0 || val.rfind("file://", 0) == 0) {
@@ -106,30 +131,35 @@ format_url(const std::string& raw)
     return "https://" + val;
 }
 
+void
+save_config(const std::string& base_dir, const app_settings& cfg)
+{
+    std::ofstream out(base_dir + "config.ini");
+    out << "port=" << cfg.port << "\n"
+        << "width=" << cfg.width << "\n"
+        << "height=" << cfg.height << "\n"
+        << "background=" << cfg.background << "\n";
+    for (const auto& it : cfg.items) {
+        out << "item=" << it.type << "|" << it.x << "|" << it.y << "|"
+            << it.w << "|" << it.h << "|" << it.target << "\n";
+    }
+}
+
 app_settings
-load_config(const std::string& base_dir, const std::string& def_file)
+load_config(const std::string& base_dir)
 {
     app_settings cfg;
     std::string path = base_dir + "config.ini";
     std::ifstream in(path);
 
     if (!in.is_open()) {
-        std::ofstream out(path);
-        out << "mode=menu\n"
-            << "config_url=\n"
-            << "width=1360\n"
-            << "height=840\n"
-            << "background=background.png\n"
-            << "window=url::https://www.google.com\n"
-            << "window=file::" << def_file << "\n"
-            << "window=url::https://www.wikipedia.org\n"
-            << "window=url::https://news.ycombinator.com\n";
-        cfg.raw_windows = {
-            "url::https://www.google.com",
-            "file::" + def_file,
-            "url::https://www.wikipedia.org",
-            "url::https://news.ycombinator.com"
+        cfg.items = {
+            {"url",   20,  20, 650, 390, "https://www.google.com"},
+            {"file",  690, 20, 650, 390, "demo_local.html"},
+            {"image", 20, 430, 650, 390, "background.png"},
+            {"url",   690, 430, 650, 390, "https://www.wikipedia.org"}
         };
+        save_config(base_dir, cfg);
         return cfg;
     }
 
@@ -146,334 +176,423 @@ load_config(const std::string& base_dir, const std::string& def_file)
         std::string key = line.substr(0, eq);
         std::string val = line.substr(eq + 1);
 
-        if (key == "mode") cfg.mode = val;
-        else if (key == "config_url") cfg.config_url = val;
-        else if (key == "background") cfg.background = val;
+        if (key == "port") cfg.port = std::clamp(std::atoi(val.c_str()), 1024, 65535);
         else if (key == "width") cfg.width = std::max(640, std::atoi(val.c_str()));
         else if (key == "height") cfg.height = std::max(480, std::atoi(val.c_str()));
-        else if (key == "window" && !val.empty()) cfg.raw_windows.push_back(val);
-    }
-
-    if (cfg.raw_windows.empty()) {
-        cfg.raw_windows = {
-            "url::https://www.google.com",
-            "file::" + def_file,
-            "url::https://www.wikipedia.org",
-            "url::https://news.ycombinator.com"
-        };
+        else if (key == "background") cfg.background = val;
+        else if (key == "item") {
+            std::stringstream ss(val);
+            std::string part;
+            std::vector<std::string> parts;
+            while (std::getline(ss, part, '|')) {
+                parts.push_back(part);
+            }
+            if (parts.size() >= 6) {
+                item_spec it;
+                it.type = parts[0];
+                it.x = std::atoi(parts[1].c_str());
+                it.y = std::atoi(parts[2].c_str());
+                it.w = std::max(80, std::atoi(parts[3].c_str()));
+                it.h = std::max(60, std::atoi(parts[4].c_str()));
+                it.target = parts[5];
+                for (size_t i = 6; i < parts.size(); ++i) {
+                    it.target += "|" + parts[i];
+                }
+                cfg.items.push_back(it);
+            }
+        }
     }
 
     return cfg;
 }
 
 std::string
-build_items_js(const std::vector<std::string>& raw_windows, const std::string& def_file)
+serialize_state_json(const app_settings& cfg)
 {
-    std::string js = "[\n";
-    for (size_t i = 0; i < 6; ++i) {
-        std::string mode = "url";
-        std::string val = "https://example.com";
-        if (i < raw_windows.size()) {
-            size_t sep = raw_windows[i].find("::");
-            if (sep != std::string::npos) {
-                mode = raw_windows[i].substr(0, sep);
-                val = raw_windows[i].substr(sep + 2);
-            } else {
-                val = raw_windows[i];
-            }
-        } else if (i == 1) {
-            mode = "file";
-            val = def_file;
-        }
-        js += "    { mode: '" + escape_js(mode) + "', val: '" + escape_js(val) + "' }";
-        if (i < 5) js += ",";
-        js += "\n";
+    std::ostringstream ss;
+    ss << "{\"width\":" << cfg.width
+       << ",\"height\":" << cfg.height
+       << ",\"background\":\"" << escape_json(cfg.background) << "\""
+       << ",\"items\":[";
+    for (size_t i = 0; i < cfg.items.size(); ++i) {
+        const auto& it = cfg.items[i];
+        ss << "{\"type\":\"" << escape_json(it.type) << "\""
+           << ",\"x\":" << it.x
+           << ",\"y\":" << it.y
+           << ",\"w\":" << it.w
+           << ",\"h\":" << it.h
+           << ",\"target\":\"" << escape_json(it.target) << "\"}";
+        if (i + 1 < cfg.items.size()) ss << ",";
     }
-    js += "  ]";
-    return js;
+    ss << "]}";
+    return ss.str();
 }
 
 std::string
-get_menu_html(const std::string& bg_uri, const std::string& def_file, const app_settings& cfg)
+get_admin_html()
 {
-    std::string html = R"html(
+    return R"html(
 <!DOCTYPE html>
 <html lang="ru">
 <head>
 <meta charset="utf-8">
+<title>Управление панелью</title>
 <style>
-  * { box-sizing: border-box; user-select: none; }
+  * { box-sizing: border-box; }
   body {
-    margin: 0; padding: 0;
-    background-color: #2b2b2b;
-    background-image: url('__BG_URI__');
-    background-size: cover;
-    background-position: center;
-    color: #222;
-    font-family: Tahoma, Arial, sans-serif;
-    display: flex; align-items: center; justify-content: center;
-    height: 100vh; overflow: hidden;
+    margin: 0; padding: 16px;
+    background: #1e1e1e; color: #e4e4e4;
+    font-family: Tahoma, Arial, sans-serif; font-size: 13px;
   }
-  .box {
-    width: 760px;
-    background: #f0f0f0;
-    border: 1px solid #888;
-    border-radius: 4px;
-    padding: 18px 20px;
-    box-shadow: 0 4px 12px rgba(0,0,0,0.45);
-    display: flex; flex-direction: column; gap: 14px;
-  }
-  .top {
+  .bar {
     display: flex; align-items: center; justify-content: space-between;
-    border-bottom: 1px solid #ccc; padding-bottom: 10px;
+    background: #2a2a2a; border: 1px solid #444; padding: 10px 14px;
+    border-radius: 4px; margin-bottom: 14px;
   }
-  .title { font-size: 16px; font-weight: bold; }
-  .counts { display: flex; align-items: center; gap: 6px; font-size: 13px; }
-  .list {
-    display: flex; flex-direction: column; gap: 8px;
-    max-height: 360px; overflow-y: auto;
-  }
-  .row {
-    background: #e4e4e4; border: 1px solid #ccc;
-    padding: 8px 10px; border-radius: 3px;
-    display: flex; align-items: center; gap: 6px; font-size: 13px;
-  }
-  .lbl { font-weight: bold; width: 62px; }
-  .inp {
-    flex: 1; padding: 5px 8px; font-size: 13px;
-    border: 1px solid #999; background: #fff;
-    font-family: Consolas, monospace;
-  }
+  .bar h2 { margin: 0; font-size: 16px; }
+  .btns { display: flex; gap: 8px; }
   button {
-    padding: 5px 10px; font-size: 12px;
-    background: #dcdcdc; border: 1px solid #888;
-    border-radius: 2px; cursor: pointer;
+    padding: 6px 12px; background: #3b3b3b; color: #fff;
+    border: 1px solid #666; border-radius: 3px; cursor: pointer; font-size: 12px;
   }
-  button:hover { background: #c8c8c8; }
-  button.active {
-    background: #557799; color: #fff; border-color: #335577; font-weight: bold;
+  button:hover { background: #4a4a4a; }
+  button.primary { background: #2d6da3; border-color: #4b8ec7; font-weight: bold; }
+  button.primary:hover { background: #377db8; }
+  button.danger { background: #7a2e2e; border-color: #a34242; }
+  .layout { display: flex; gap: 16px; align-items: flex-start; }
+  .stage-wrap {
+    background: #141414; border: 1px solid #444; padding: 10px; border-radius: 4px;
   }
-  .bottom {
-    display: flex; justify-content: space-between; align-items: center;
-    border-top: 1px solid #ccc; padding-top: 12px;
+  #stage {
+    position: relative; background: #2c313a; border: 1px solid #666;
+    overflow: hidden; user-select: none;
   }
-  .info { font-size: 11px; color: #555; line-height: 1.35; }
-  .go {
-    padding: 8px 22px; font-size: 13px; font-weight: bold;
-    background: #d0e0f0; border: 1px solid #557799;
+  .blk {
+    position: absolute; border: 2px solid #5aa2e0;
+    background: rgba(90, 162, 224, 0.22);
+    color: #fff; font-size: 11px; padding: 4px;
+    cursor: move; overflow: hidden;
   }
-  .go:hover { background: #bcd4ec; }
+  .blk.sel { border-color: #f0b429; background: rgba(240, 180, 41, 0.28); z-index: 10; }
+  .blk .rsz {
+    position: absolute; right: 0; bottom: 0; width: 12px; height: 12px;
+    background: #f0b429; cursor: nwse-resize;
+  }
+  .side {
+    width: 380px; background: #2a2a2a; border: 1px solid #444;
+    padding: 12px; border-radius: 4px; display: flex; flex-direction: column; gap: 10px;
+  }
+  .card {
+    background: #222; border: 1px solid #3d3d3d; padding: 10px; border-radius: 3px;
+    display: flex; flex-direction: column; gap: 8px;
+  }
+  .row { display: flex; gap: 6px; align-items: center; }
+  .row label { width: 72px; color: #bbb; font-size: 12px; }
+  input, select {
+    flex: 1; padding: 5px 7px; background: #181818; color: #fff;
+    border: 1px solid #555; border-radius: 2px; font-family: Consolas, monospace; font-size: 12px;
+  }
+  .num { width: 70px; flex: none; }
+  #status { font-size: 12px; color: #7cd992; }
 </style>
 </head>
 <body>
-  <div class="box">
-    <div class="top">
-      <div class="title">Настройка окон браузера</div>
-      <div class="counts">
-        <span>Количество окон:</span>
-        <button id="cnt-1" onclick="set_count(1)">1</button>
-        <button id="cnt-2" onclick="set_count(2)">2</button>
-        <button id="cnt-3" onclick="set_count(3)">3</button>
-        <button id="cnt-4" onclick="set_count(4)">4</button>
-        <button id="cnt-6" onclick="set_count(6)">6</button>
-      </div>
-    </div>
-    <div class="list" id="rows"></div>
-    <div class="bottom">
-      <div class="info">
-        Перемещение: за верхний край (или Alt + ЛКМ), размер: правый нижний угол.<br>
-        F1 — меню, F2 — сетка, F5 — тест JS, ESC — выход.
-      </div>
-      <button class="go" onclick="start_app()">Запустить</button>
+  <div class="bar">
+    <h2>Web-панель управления экраном</h2>
+    <div class="btns">
+      <span id="status"></span>
+      <button onclick="add_item('url')">+ Ссылка</button>
+      <button onclick="add_item('file')">+ HTML файл</button>
+      <button onclick="add_item('image')">+ Картинка</button>
+      <button class="primary" onclick="apply_state()">Применить и сохранить</button>
     </div>
   </div>
 
+  <div class="layout">
+    <div class="stage-wrap">
+      <div id="stage"></div>
+    </div>
+    <div class="side" id="editor"></div>
+  </div>
+
 <script>
-  const items = __ITEMS_JS__;
+  let state = { width: 1360, height: 840, background: 'background.png', items: [] };
+  let sel_idx = 0;
+  const SCALE = 0.62;
 
-  let count = __INIT_COUNT__;
-  let active_idx = 0;
-  let seq = 0;
-
-  function send_cmd(cmd, data) {
-    seq++;
-    document.title = cmd + '|' + seq + '|' + data;
+  async function load_state() {
+    const r = await fetch('/api/state');
+    state = await r.json();
+    render();
   }
 
-  function save_inputs() {
-    for (let i = 0; i < count; i++) {
-      const el = document.getElementById('inp-' + i);
-      if (el) items[i].val = el.value;
-    }
+  function add_item(type) {
+    const def = type === 'url' ? 'https://example.com' : (type === 'file' ? 'demo_local.html' : 'background.png');
+    state.items.push({ type, x: 40, y: 40, w: 420, h: 300, target: def });
+    sel_idx = state.items.length - 1;
+    render();
   }
 
-  function set_count(n) {
-    save_inputs();
-    count = n;
-    [1, 2, 3, 4, 6].forEach(v => {
-      const b = document.getElementById('cnt-' + v);
-      if (b) b.className = (v === n) ? 'active' : '';
-    });
+  function del_item(i) {
+    state.items.splice(i, 1);
+    sel_idx = Math.max(0, Math.min(sel_idx, state.items.length - 1));
     render();
   }
 
   function render() {
-    const root = document.getElementById('rows');
-    root.innerHTML = '';
-    for (let i = 0; i < count; i++) {
-      const it = items[i];
-      const is_file = it.mode === 'file';
-      const row = document.createElement('div');
-      row.className = 'row';
-      row.innerHTML = `
-        <div class="lbl">Окно #${i + 1}:</div>
-        <button class="${!is_file ? 'active' : ''}" onclick="set_mode(${i}, 'url')">Ссылка</button>
-        <button class="${is_file ? 'active' : ''}" onclick="set_mode(${i}, 'file')">Файл</button>
-        <input class="inp" id="inp-${i}" value="${it.val}"
-               onfocus="active_idx = ${i}"
-               oninput="items[${i}].val = this.value" />
-        <button onclick="paste_text(${i})">Вставить</button>
-        <button onclick="clear_text(${i})">Очистить</button>
-        ${is_file ? `<button onclick="pick_file(${i})">Обзор...</button>` : ''}
+    const st = document.getElementById('stage');
+    st.style.width = Math.round(state.width * SCALE) + 'px';
+    st.style.height = Math.round(state.height * SCALE) + 'px';
+    st.innerHTML = '';
+
+    state.items.forEach((it, i) => {
+      const el = document.createElement('div');
+      el.className = 'blk' + (i === sel_idx ? ' sel' : '');
+      el.style.left = Math.round(it.x * SCALE) + 'px';
+      el.style.top = Math.round(it.y * SCALE) + 'px';
+      el.style.width = Math.round(it.w * SCALE) + 'px';
+      el.style.height = Math.round(it.h * SCALE) + 'px';
+      el.innerHTML = `<b>#${i + 1} [${it.type}]</b><br>${it.target}<div class="rsz"></div>`;
+
+      el.onmousedown = (e) => {
+        e.stopPropagation();
+        sel_idx = i;
+        render_editor();
+        document.querySelectorAll('.blk').forEach((b, idx) => b.className = 'blk' + (idx === i ? ' sel' : ''));
+
+        const is_rsz = e.target.className === 'rsz';
+        const sx = e.clientX, sy = e.clientY;
+        const ox = it.x, oy = it.y, ow = it.w, oh = it.h;
+
+        window.onmousemove = (me) => {
+          const dx = Math.round((me.clientX - sx) / SCALE);
+          const dy = Math.round((me.clientY - sy) / SCALE);
+          if (is_rsz) {
+            it.w = Math.max(80, Math.min(state.width - it.x, ow + dx));
+            it.h = Math.max(60, Math.min(state.height - it.y, oh + dy));
+          } else {
+            it.x = Math.max(0, Math.min(state.width - it.w, ox + dx));
+            it.y = Math.max(0, Math.min(state.height - it.h, oy + dy));
+          }
+          el.style.left = Math.round(it.x * SCALE) + 'px';
+          el.style.top = Math.round(it.y * SCALE) + 'px';
+          el.style.width = Math.round(it.w * SCALE) + 'px';
+          el.style.height = Math.round(it.h * SCALE) + 'px';
+          render_editor();
+        };
+        window.onmouseup = () => { window.onmousemove = null; window.onmouseup = null; };
+      };
+      st.appendChild(el);
+    });
+
+    render_editor();
+  }
+
+  function render_editor() {
+    const ed = document.getElementById('editor');
+    let html = `
+      <div class="card">
+        <b>Общие настройки экрана</b>
+        <div class="row"><label>Фон:</label><input value="${state.background}" oninput="state.background=this.value"></div>
+        <div class="row"><label>Размер:</label>
+          <input class="num" type="number" value="${state.width}" oninput="state.width=+this.value;render()"> x
+          <input class="num" type="number" value="${state.height}" oninput="state.height=+this.value;render()">
+        </div>
+      </div>
+    `;
+
+    if (state.items[sel_idx]) {
+      const it = state.items[sel_idx];
+      html += `
+        <div class="card">
+          <div class="row" style="justify-content:space-between;">
+            <b>Элемент #${sel_idx + 1}</b>
+            <button class="danger" onclick="del_item(${sel_idx})">Удалить</button>
+          </div>
+          <div class="row"><label>Тип:</label>
+            <select onchange="state.items[${sel_idx}].type=this.value;render()">
+              <option value="url" ${it.type==='url'?'selected':''}>Ссылка (URL)</option>
+              <option value="file" ${it.type==='file'?'selected':''}>Локальный HTML</option>
+              <option value="image" ${it.type==='image'?'selected':''}>Картинка (PNG/JPG)</option>
+            </select>
+          </div>
+          <div class="row"><label>Путь / URL:</label>
+            <input value="${it.target}" oninput="state.items[${sel_idx}].target=this.value;render()">
+          </div>
+          <div class="row"><label>Позиция:</label>
+            X: <input class="num" type="number" value="${it.x}" oninput="state.items[${sel_idx}].x=+this.value;render()">
+            Y: <input class="num" type="number" value="${it.y}" oninput="state.items[${sel_idx}].y=+this.value;render()">
+          </div>
+          <div class="row"><label>Размер:</label>
+            W: <input class="num" type="number" value="${it.w}" oninput="state.items[${sel_idx}].w=+this.value;render()">
+            H: <input class="num" type="number" value="${it.h}" oninput="state.items[${sel_idx}].h=+this.value;render()">
+          </div>
+        </div>
       `;
-      root.appendChild(row);
+    }
+    ed.innerHTML = html;
+  }
+
+  async function apply_state() {
+    const lines = [
+      'width=' + state.width,
+      'height=' + state.height,
+      'background=' + encodeURIComponent(state.background)
+    ];
+    state.items.forEach(it => {
+      lines.push('item=' + [it.type, it.x, it.y, it.w, it.h, encodeURIComponent(it.target)].join('|'));
+    });
+
+    const r = await fetch('/api/apply', { method: 'POST', body: lines.join('\n') });
+    if (r.ok) {
+      const st = document.getElementById('status');
+      st.textContent = 'Применено!';
+      setTimeout(() => st.textContent = '', 2000);
     }
   }
 
-  function set_mode(i, m) {
-    save_inputs();
-    items[i].mode = m;
-    if (m === 'file' && items[i].val.startsWith('http')) {
-      items[i].val = '__DEF_FILE__';
-    } else if (m === 'url' && !items[i].val.startsWith('http')) {
-      items[i].val = 'https://example.com';
-    }
-    render();
-  }
-
-  function clear_text(i) {
-    items[i].val = '';
-    const el = document.getElementById('inp-' + i);
-    if (el) { el.value = ''; el.focus(); }
-  }
-
-  function paste_text(i) {
-    active_idx = i;
-    send_cmd('CMD_PASTE', String(i));
-  }
-
-  window.set_clipboard_text = (i, txt) => {
-    const idx = (i >= 0 && i < count) ? i : active_idx;
-    const el = document.getElementById('inp-' + idx);
-    if (el) {
-      el.value = txt;
-      items[idx].val = txt;
-      el.focus();
-    }
-  };
-
-  function pick_file(i) {
-    save_inputs();
-    send_cmd('CMD_BROWSE', String(i));
-  }
-
-  window.set_file_path = (i, path) => {
-    items[i].mode = 'file';
-    items[i].val = path;
-    render();
-  };
-
-  function start_app() {
-    save_inputs();
-    const out = [];
-    for (let i = 0; i < count; i++) {
-      let v = (items[i].val || '').trim();
-      if (!v) v = 'https://example.com';
-      out.push(encodeURIComponent(items[i].mode + '::' + v));
-    }
-    send_cmd('CMD_LAUNCH', out.join('|'));
-  }
-
-  set_count(count);
+  load_state();
 </script>
 </body>
 </html>
 )html";
-
-    int init_cnt = std::clamp(static_cast<int>(cfg.raw_windows.size()), 1, 6);
-    std::string items_js = build_items_js(cfg.raw_windows, def_file);
-
-    auto replace_all = [&](const std::string& from, const std::string& to) {
-        size_t p = 0;
-        while ((p = html.find(from, p)) != std::string::npos) {
-            html.replace(p, from.length(), to);
-            p += to.length();
-        }
-    };
-
-    replace_all("__BG_URI__", bg_uri);
-    replace_all("__DEF_FILE__", escape_js(def_file));
-    replace_all("__ITEMS_JS__", items_js);
-    replace_all("__INIT_COUNT__", std::to_string(init_cnt));
-
-    return html;
 }
 
-GLuint
-load_background(const std::string& dir, const std::string& preferred, std::string& out_path)
+void
+http_server_loop(int port, std::string base_dir)
 {
-    std::vector<std::string> names = {
-        preferred,
-        "background.png", "background.jpg", "background.jpeg", "background.bmp",
-        "../background.png", "../background.jpg", "../background.bmp"
-    };
+#ifdef _WIN32
+    WSADATA wsa;
+    WSAStartup(MAKEWORD(2, 2), &wsa);
+#endif
 
-    int w = 0, h = 0, ch = 0;
-    unsigned char* data = nullptr;
+    sock_t srv = socket(AF_INET, SOCK_STREAM, 0);
+    if (srv == INVALID_SOCK) return;
 
-    for (const auto& name : names) {
-        if (name.empty()) continue;
-        std::string p = (name[0] == '/' || (name.size() > 1 && name[1] == ':')) ? name : (dir + name);
-        data = stbi_load(p.c_str(), &w, &h, &ch, 4);
-        if (data) {
-            out_path = p;
-            break;
-        }
+    int opt = 1;
+    setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&opt), sizeof(opt));
+
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = INADDR_ANY;
+    addr.sin_port = htons(static_cast<uint16_t>(port));
+
+    if (bind(srv, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0) {
+        CLOSE_SOCK(srv);
+        return;
     }
+    listen(srv, 8);
 
-    if (!data) {
-        std::string bmp = dir + "background.bmp";
-        w = 640; h = 400;
-        std::vector<unsigned char> buf(w * h * 4);
-        for (int y = 0; y < h; ++y) {
-            for (int x = 0; x < w; ++x) {
-                unsigned char c = ((x % 32 == 0) || (y % 32 == 0)) ? 52 : 42;
-                size_t idx = static_cast<size_t>(y * w + x) * 4;
-                buf[idx + 0] = c;
-                buf[idx + 1] = c + 4;
-                buf[idx + 2] = c + 10;
-                buf[idx + 3] = 255;
+    while (server_running) {
+        sock_t cli = accept(srv, nullptr, nullptr);
+        if (cli == INVALID_SOCK) continue;
+
+        std::string req;
+        char buf[4096];
+        int n = recv(cli, buf, sizeof(buf) - 1, 0);
+        if (n > 0) {
+            buf[n] = '\0';
+            req = buf;
+        }
+
+        size_t hdr_end = req.find("\r\n\r\n");
+        if (hdr_end != std::string::npos) {
+            size_t cl_pos = req.find("Content-Length:");
+            if (cl_pos != std::string::npos) {
+                int content_len = std::atoi(req.c_str() + cl_pos + 15);
+                while (static_cast<int>(req.size() - (hdr_end + 4)) < content_len) {
+                    int m = recv(cli, buf, sizeof(buf) - 1, 0);
+                    if (m <= 0) break;
+                    buf[m] = '\0';
+                    req += buf;
+                }
             }
         }
 
-        SDL_Surface* s = SDL_CreateRGBSurfaceFrom(
-            buf.data(), w, h, 32, w * 4,
-            0x000000FF, 0x0000FF00, 0x00FF0000, 0xFF000000
-        );
-        if (s) {
-            SDL_SaveBMP(s, bmp.c_str());
-            SDL_FreeSurface(s);
-            out_path = bmp;
+        std::string status = "200 OK";
+        std::string ctype = "text/html; charset=utf-8";
+        std::string body;
+
+        if (req.rfind("GET /api/state", 0) == 0) {
+            ctype = "application/json; charset=utf-8";
+            std::lock_guard<std::mutex> lock(state_mtx);
+            body = serialize_state_json(global_cfg);
+        } else if (req.rfind("POST /api/apply", 0) == 0 && hdr_end != std::string::npos) {
+            std::string payload = req.substr(hdr_end + 4);
+            std::stringstream ss(payload);
+            std::string line;
+
+            app_settings next_cfg;
+            {
+                std::lock_guard<std::mutex> lock(state_mtx);
+                next_cfg.port = global_cfg.port;
+                next_cfg.width = global_cfg.width;
+                next_cfg.height = global_cfg.height;
+                next_cfg.background = global_cfg.background;
+            }
+
+            while (std::getline(ss, line)) {
+                while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
+                size_t eq = line.find('=');
+                if (eq == std::string::npos) continue;
+                std::string k = line.substr(0, eq);
+                std::string v = line.substr(eq + 1);
+
+                if (k == "width") next_cfg.width = std::max(640, std::atoi(v.c_str()));
+                else if (k == "height") next_cfg.height = std::max(480, std::atoi(v.c_str()));
+                else if (k == "background") next_cfg.background = url_decode(v);
+                else if (k == "item") {
+                    std::stringstream is(v);
+                    std::string p;
+                    std::vector<std::string> pts;
+                    while (std::getline(is, p, '|')) pts.push_back(p);
+                    if (pts.size() >= 6) {
+                        item_spec it;
+                        it.type = pts[0];
+                        it.x = std::atoi(pts[1].c_str());
+                        it.y = std::atoi(pts[2].c_str());
+                        it.w = std::max(80, std::atoi(pts[3].c_str()));
+                        it.h = std::max(60, std::atoi(pts[4].c_str()));
+                        it.target = url_decode(pts[5]);
+                        next_cfg.items.push_back(it);
+                    }
+                }
+            }
+
+            {
+                std::lock_guard<std::mutex> lock(state_mtx);
+                global_cfg = next_cfg;
+                save_config(base_dir, global_cfg);
+                reload_requested = true;
+            }
+
+            ctype = "application/json";
+            body = "{\"ok\":true}";
+        } else {
+            body = get_admin_html();
         }
 
-        GLuint tex = 0;
-        glGenTextures(1, &tex);
-        glBindTexture(GL_TEXTURE_2D, tex);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, buf.data());
-        return tex;
+        std::ostringstream resp;
+        resp << "HTTP/1.1 " << status << "\r\n"
+             << "Content-Type: " << ctype << "\r\n"
+             << "Content-Length: " << body.size() << "\r\n"
+             << "Connection: close\r\n\r\n"
+             << body;
+
+        std::string out = resp.str();
+        send(cli, out.c_str(), static_cast<int>(out.size()), 0);
+        CLOSE_SOCK(cli);
     }
+
+    CLOSE_SOCK(srv);
+}
+
+GLuint
+load_image_texture(const std::string& full_path)
+{
+    int w = 0, h = 0, ch = 0;
+    unsigned char* data = stbi_load(full_path.c_str(), &w, &h, &ch, 4);
+    if (!data) return 0;
 
     GLuint tex = 0;
     glGenTextures(1, &tex);
@@ -486,21 +605,55 @@ load_background(const std::string& dir, const std::string& preferred, std::strin
     return tex;
 }
 
+GLuint
+load_background(const std::string& dir, const std::string& preferred)
+{
+    std::vector<std::string> names = {
+        preferred, "background.png", "background.jpg", "background.jpeg", "background.bmp"
+    };
+
+    for (const auto& name : names) {
+        if (name.empty()) continue;
+        GLuint tex = load_image_texture(resolve_path(dir, name));
+        if (tex) return tex;
+    }
+
+    int w = 64, h = 64;
+    std::vector<unsigned char> buf(w * h * 4);
+    for (int i = 0; i < w * h; ++i) {
+        buf[i * 4 + 0] = 36;
+        buf[i * 4 + 1] = 40;
+        buf[i * 4 + 2] = 48;
+        buf[i * 4 + 3] = 255;
+    }
+    GLuint tex = 0;
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, buf.data());
+    return tex;
+}
+
 void
-draw_background(GLuint tex, int w, int h)
+draw_quad_tex(GLuint tex, int x, int y, int w, int h)
 {
     if (!tex) return;
     glEnable(GL_TEXTURE_2D);
     glBindTexture(GL_TEXTURE_2D, tex);
     glColor4f(1.0f, 1.0f, 1.0f, 1.0f);
 
-    glBegin(GL_QUADS);
-        glTexCoord2f(0.0f, 0.0f); glVertex2f(0.0f, 0.0f);
-        glTexCoord2f(1.0f, 0.0f); glVertex2f(static_cast<float>(w), 0.0f);
-        glTexCoord2f(1.0f, 1.0f); glVertex2f(static_cast<float>(w), static_cast<float>(h));
-        glTexCoord2f(0.0f, 1.0f); glVertex2f(0.0f, static_cast<float>(h));
-    glEnd();
+    float x1 = static_cast<float>(x);
+    float y1 = static_cast<float>(y);
+    float x2 = static_cast<float>(x + w);
+    float y2 = static_cast<float>(y + h);
 
+    glBegin(GL_QUADS);
+        glTexCoord2f(0.0f, 0.0f); glVertex2f(x1, y1);
+        glTexCoord2f(1.0f, 0.0f); glVertex2f(x2, y1);
+        glTexCoord2f(1.0f, 1.0f); glVertex2f(x2, y2);
+        glTexCoord2f(0.0f, 1.0f); glVertex2f(x1, y2);
+    glEnd();
     glDisable(GL_TEXTURE_2D);
 }
 
@@ -522,15 +675,14 @@ public:
     IMPLEMENT_REFCOUNTING(app_config);
 };
 
-class browser_win : public CefClient,
-                    public CefRenderHandler,
-                    public CefLifeSpanHandler,
-                    public CefDisplayHandler,
-                    public CefLoadHandler {
+class panel_item : public CefClient,
+                   public CefRenderHandler,
+                   public CefLifeSpanHandler,
+                   public CefLoadHandler {
 public:
-    int m_id;
+    std::string m_type;
     int m_x = 0, m_y = 0;
-    int m_w = 500, m_h = 350;
+    int m_w = 400, m_h = 300;
     GLuint m_tex = 0;
 
     std::mutex m_mtx;
@@ -539,19 +691,23 @@ public:
 
     CefRefPtr<CefBrowser> m_browser;
 
-    browser_win(int win_id, int px, int py, int pw, int ph)
-        : m_id(win_id), m_x(px), m_y(py), m_w(pw), m_h(ph)
+    panel_item(const std::string& type, int px, int py, int pw, int ph, const std::string& img_path = "")
+        : m_type(type), m_x(px), m_y(py), m_w(pw), m_h(ph)
     {
-        m_buf.resize(static_cast<size_t>(m_w) * static_cast<size_t>(m_h) * 4, 240);
-        glGenTextures(1, &m_tex);
-        glBindTexture(GL_TEXTURE_2D, m_tex);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-        glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, m_w, m_h, 0, GL_BGRA, GL_UNSIGNED_BYTE, m_buf.data());
+        if (m_type == "image") {
+            m_tex = load_image_texture(img_path);
+        } else {
+            m_buf.resize(static_cast<size_t>(m_w) * static_cast<size_t>(m_h) * 4, 240);
+            glGenTextures(1, &m_tex);
+            glBindTexture(GL_TEXTURE_2D, m_tex);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, m_w, m_h, 0, GL_BGRA, GL_UNSIGNED_BYTE, m_buf.data());
+        }
     }
 
-    ~browser_win()
+    ~panel_item()
     {
         if (m_tex) glDeleteTextures(1, &m_tex);
     }
@@ -561,35 +717,9 @@ public:
         return px >= m_x && px < (m_x + m_w) && py >= m_y && py < (m_y + m_h);
     }
 
-    bool hit_drag(int px, int py) const
-    {
-        return hit(px, py) && (py - m_y) <= header_drag_h;
-    }
-
-    bool hit_resize(int px, int py) const
-    {
-        return hit(px, py) && (px >= m_x + m_w - corner_resize) && (py >= m_y + m_h - corner_resize);
-    }
-
-    void resize(int nw, int nh)
-    {
-        nw = std::max(200, nw);
-        nh = std::max(140, nh);
-        if (nw == m_w && nh == m_h) return;
-
-        {
-            std::lock_guard<std::mutex> lock(m_mtx);
-            m_w = nw;
-            m_h = nh;
-        }
-        if (m_browser) {
-            m_browser->GetHost()->WasResized();
-            m_browser->GetHost()->Invalidate(PET_VIEW);
-        }
-    }
-
     void update_tex()
     {
+        if (m_type == "image") return;
         std::lock_guard<std::mutex> lock(m_mtx);
         if (!m_updated || m_buf.empty()) return;
         glBindTexture(GL_TEXTURE_2D, m_tex);
@@ -598,16 +728,8 @@ public:
         m_updated = false;
     }
 
-    void run_js(const std::string& code)
-    {
-        if (m_browser && m_browser->GetMainFrame()) {
-            m_browser->GetMainFrame()->ExecuteJavaScript(code, m_browser->GetMainFrame()->GetURL(), 0);
-        }
-    }
-
     CefRefPtr<CefRenderHandler> GetRenderHandler() override { return this; }
     CefRefPtr<CefLifeSpanHandler> GetLifeSpanHandler() override { return this; }
-    CefRefPtr<CefDisplayHandler> GetDisplayHandler() override { return this; }
     CefRefPtr<CefLoadHandler> GetLoadHandler() override { return this; }
 
     void OnAfterCreated(CefRefPtr<CefBrowser> b) override
@@ -630,39 +752,6 @@ public:
         m_browser = nullptr;
     }
 
-    void OnTitleChange(CefRefPtr<CefBrowser> b, const CefString& title) override
-    {
-        std::string t = title.ToString();
-
-        auto get_arg = [](const std::string& s) -> std::string {
-            size_t p1 = s.find('|');
-            if (p1 == std::string::npos) return "";
-            size_t p2 = s.find('|', p1 + 1);
-            if (p2 == std::string::npos) return "";
-            return s.substr(p2 + 1);
-        };
-
-        if (t.rfind("CMD_LAUNCH|", 0) == 0) {
-            std::stringstream ss(get_arg(t));
-            std::string item;
-            std::vector<std::string> list;
-            while (std::getline(ss, item, '|')) {
-                if (!item.empty()) list.push_back(format_url(item));
-            }
-            if (!list.empty()) {
-                std::lock_guard<std::mutex> lock(state_mtx);
-                target_urls = list;
-                start_workspace = true;
-            }
-        } else if (t.rfind("CMD_BROWSE|", 0) == 0) {
-            std::lock_guard<std::mutex> lock(state_mtx);
-            file_picker_idx = std::atoi(get_arg(t).c_str());
-        } else if (t.rfind("CMD_PASTE|", 0) == 0) {
-            std::lock_guard<std::mutex> lock(state_mtx);
-            paste_target_idx = std::atoi(get_arg(t).c_str());
-        }
-    }
-
     void GetViewRect(CefRefPtr<CefBrowser> b, CefRect& rect) override
     {
         std::lock_guard<std::mutex> lock(m_mtx);
@@ -681,111 +770,8 @@ public:
         m_updated = true;
     }
 
-    IMPLEMENT_REFCOUNTING(browser_win);
+    IMPLEMENT_REFCOUNTING(panel_item);
 };
-
-void
-draw_window(CefRefPtr<browser_win>& win, bool active, bool border = true)
-{
-    win->update_tex();
-
-    float x1 = static_cast<float>(win->m_x);
-    float y1 = static_cast<float>(win->m_y);
-    float x2 = static_cast<float>(win->m_x + win->m_w);
-    float y2 = static_cast<float>(win->m_y + win->m_h);
-
-    glEnable(GL_TEXTURE_2D);
-    glBindTexture(GL_TEXTURE_2D, win->m_tex);
-    glColor4f(1.0f, 1.0f, 1.0f, 1.0f);
-
-    glBegin(GL_QUADS);
-        glTexCoord2f(0.0f, 0.0f); glVertex2f(x1, y1);
-        glTexCoord2f(1.0f, 0.0f); glVertex2f(x2, y1);
-        glTexCoord2f(1.0f, 1.0f); glVertex2f(x2, y2);
-        glTexCoord2f(0.0f, 1.0f); glVertex2f(x1, y2);
-    glEnd();
-    glDisable(GL_TEXTURE_2D);
-
-    if (!border) return;
-
-    if (active) glColor4f(0.85f, 0.85f, 0.85f, 1.0f);
-    else glColor4f(0.35f, 0.35f, 0.35f, 0.9f);
-
-    glLineWidth(1.5f);
-    glBegin(GL_LINE_LOOP);
-        glVertex2f(x1, y1);
-        glVertex2f(x2, y1);
-        glVertex2f(x2, y2);
-        glVertex2f(x1, y2);
-    glEnd();
-}
-
-void
-layout_grid(std::vector<CefRefPtr<browser_win>>& wins, int screen_w, int screen_h)
-{
-    int n = static_cast<int>(wins.size());
-    if (n == 0) return;
-
-    int cols = (n == 1) ? 1 : (n <= 4 ? 2 : 3);
-    int rows = (n + cols - 1) / cols;
-
-    int gap = 18;
-    int w = (screen_w - gap * (cols + 1)) / cols;
-    int h = (screen_h - gap * (rows + 1)) / rows;
-
-    for (int i = 0; i < n; ++i) {
-        int c = i % cols;
-        int r = i / cols;
-        wins[i]->m_x = gap + c * (w + gap);
-        wins[i]->m_y = gap + r * (h + gap);
-        wins[i]->resize(w, h);
-    }
-}
-
-std::string
-choose_file_dialog()
-{
-#ifdef _WIN32
-    FILE* p = _popen(
-        "powershell -NoProfile -Command \"Add-Type -AssemblyName System.Windows.Forms; "
-        "$f = New-Object System.Windows.Forms.OpenFileDialog; "
-        "$f.Filter = 'HTML Files (*.html;*.htm)|*.html;*.htm|All Files (*.*)|*.*'; "
-        "if($f.ShowDialog() -eq 'OK'){Write-Output $f.FileName}\"", "r");
-    if (!p) return "";
-    char buf[1024];
-    std::string res;
-    if (fgets(buf, sizeof(buf), p) != nullptr) {
-        res = buf;
-        while (!res.empty() && (res.back() == '\n' || res.back() == '\r')) res.pop_back();
-    }
-    _pclose(p);
-    for (char& c : res) if (c == '\\') c = '/';
-    return res;
-#else
-    FILE* p = popen("zenity --file-selection --title='Выберите HTML файл' --file-filter='*.html *.htm *' 2>/dev/null || kdialog --getopenfilename ~ '*.html *.htm' 2>/dev/null", "r");
-    if (!p) return "";
-    char buf[1024];
-    std::string res;
-    if (fgets(buf, sizeof(buf), p) != nullptr) {
-        res = buf;
-        while (!res.empty() && (res.back() == '\n' || res.back() == '\r')) res.pop_back();
-    }
-    pclose(p);
-    return res;
-#endif
-}
-
-void
-paste_clipboard(CefRefPtr<browser_win>& menu_win, int idx)
-{
-    if (!menu_win || !SDL_HasClipboardText()) return;
-    char* clip = SDL_GetClipboardText();
-    if (clip) {
-        std::string safe = escape_js(clip);
-        SDL_free(clip);
-        menu_win->run_js("window.set_clipboard_text(" + std::to_string(idx) + ", '" + safe + "');");
-    }
-}
 
 int
 main(int argc, char* argv[])
@@ -812,12 +798,20 @@ main(int argc, char* argv[])
     if (base_ptr) SDL_free(base_ptr);
     for (char& c : base_dir) if (c == '\\') c = '/';
 
-    const std::string demo_file = base_dir + "demo_local.html";
-    const std::string menu_file = base_dir + "launcher.html";
+    {
+        std::ofstream df(base_dir + "demo_local.html");
+        df << "<!DOCTYPE html><html><body style='background:#f5f5f5;color:#222;font-family:sans-serif;padding:20px;'>"
+              "<h3>Локальный файл (demo_local.html)</h3><p>Управляется через Web-панель.</p></body></html>";
+    }
 
-    app_settings cfg = load_config(base_dir, demo_file);
-    int screen_w = cfg.width;
-    int screen_h = cfg.height;
+    {
+        std::lock_guard<std::mutex> lock(state_mtx);
+        global_cfg = load_config(base_dir);
+    }
+
+    int screen_w = global_cfg.width;
+    int screen_h = global_cfg.height;
+    int port = global_cfg.port;
 
     SDL_Window* window = SDL_CreateWindow(
         "Workspace",
@@ -830,115 +824,66 @@ main(int argc, char* argv[])
     SDL_GLContext gl_ctx = SDL_GL_CreateContext(window);
     SDL_GL_SetSwapInterval(1);
 
-    std::string bg_path;
-    GLuint bg_tex = load_background(base_dir, cfg.background, bg_path);
-    std::string bg_uri = format_url("file::" + bg_path);
+    GLuint bg_tex = load_background(base_dir, global_cfg.background);
+    std::vector<CefRefPtr<panel_item>> panels;
 
-    {
-        std::ofstream df(demo_file);
-        df << "<!DOCTYPE html><html><body style='background:#f5f5f5;color:#222;font-family:sans-serif;padding:20px;'>"
-              "<h3>Локальный файл (demo_local.html)</h3><p>Загружен из папки программы.</p></body></html>";
-    }
-    {
-        std::ofstream mf(menu_file);
-        mf << get_menu_html(bg_uri, demo_file, cfg);
-    }
-
-    bool in_menu = true;
-    CefRefPtr<browser_win> menu_win;
-    std::vector<CefRefPtr<browser_win>> wins;
-
-    auto open_menu = [&]() {
-        for (auto& w : wins) {
-            if (w->m_browser) w->m_browser->GetHost()->CloseBrowser(true);
+    auto rebuild_panels = [&](const app_settings& cfg) {
+        for (auto& p : panels) {
+            if (p->m_browser) p->m_browser->GetHost()->CloseBrowser(true);
         }
-        wins.clear();
+        panels.clear();
 
-        menu_win = new browser_win(0, 0, 0, screen_w, screen_h);
-        CefWindowInfo info;
-        info.SetAsWindowless(0);
-        CefBrowserSettings bset;
-        bset.windowless_frame_rate = 60;
+        if (cfg.width != screen_w || cfg.height != screen_h) {
+            screen_w = cfg.width;
+            screen_h = cfg.height;
+            SDL_SetWindowSize(window, screen_w, screen_h);
+        }
 
-        CefBrowserHost::CreateBrowser(info, menu_win, format_url("file::" + menu_file), bset, nullptr, nullptr);
-        in_menu = true;
+        if (bg_tex) glDeleteTextures(1, &bg_tex);
+        bg_tex = load_background(base_dir, cfg.background);
+
+        for (const auto& it : cfg.items) {
+            if (it.type == "image") {
+                panels.push_back(new panel_item("image", it.x, it.y, it.w, it.h, resolve_path(base_dir, it.target)));
+            } else {
+                CefRefPtr<panel_item> item = new panel_item(it.type, it.x, it.y, it.w, it.h);
+                panels.push_back(item);
+
+                CefWindowInfo info;
+                info.SetAsWindowless(0);
+                CefBrowserSettings bset;
+                bset.windowless_frame_rate = 60;
+                bset.background_color = CefColorSetARGB(255, 255, 255, 255);
+
+                std::string url = format_cef_url(base_dir, it.type, it.target);
+                CefBrowserHost::CreateBrowser(info, item, url, bset, nullptr, nullptr);
+            }
+        }
     };
 
-    auto open_workspace = [&](const std::vector<std::string>& urls) {
-        if (menu_win && menu_win->m_browser) {
-            menu_win->m_browser->GetHost()->CloseBrowser(true);
-        }
-        menu_win = nullptr;
-
-        wins.clear();
-        for (size_t i = 0; i < urls.size(); ++i) {
-            wins.push_back(new browser_win(static_cast<int>(i + 1), 0, 0, 500, 350));
-        }
-
-        layout_grid(wins, screen_w, screen_h);
-
-        for (size_t i = 0; i < urls.size(); ++i) {
-            CefWindowInfo info;
-            info.SetAsWindowless(0);
-            CefBrowserSettings bset;
-            bset.windowless_frame_rate = 60;
-            bset.background_color = CefColorSetARGB(255, 255, 255, 255);
-
-            CefBrowserHost::CreateBrowser(info, wins[i], urls[i], bset, nullptr, nullptr);
-        }
-
-        in_menu = false;
-    };
-
-    if (cfg.mode == "auto" && !cfg.raw_windows.empty()) {
-        std::vector<std::string> urls;
-        for (const auto& item : cfg.raw_windows) {
-            urls.push_back(format_url(item));
-        }
-        open_workspace(urls);
-    } else {
-        open_menu();
+    {
+        std::lock_guard<std::mutex> lock(state_mtx);
+        rebuild_panels(global_cfg);
     }
 
-    CefRefPtr<browser_win> dragged = nullptr;
-    CefRefPtr<browser_win> resized = nullptr;
-    int off_x = 0, off_y = 0;
-    int start_w = 0, start_h = 0, start_mx = 0, start_my = 0;
+    std::thread srv_thread(http_server_loop, port, base_dir);
+    srv_thread.detach();
 
     bool running = true;
     while (running) {
         {
-            std::vector<std::string> to_open;
-            int pick_i = -1;
-            int paste_i = -1;
-
+            bool need_reload = false;
+            app_settings cfg_copy;
             {
                 std::lock_guard<std::mutex> lock(state_mtx);
-                if (start_workspace) {
-                    start_workspace = false;
-                    to_open = target_urls;
-                }
-                if (file_picker_idx >= 0) {
-                    pick_i = file_picker_idx;
-                    file_picker_idx = -1;
-                }
-                if (paste_target_idx >= 0) {
-                    paste_i = paste_target_idx;
-                    paste_target_idx = -1;
+                if (reload_requested) {
+                    reload_requested = false;
+                    need_reload = true;
+                    cfg_copy = global_cfg;
                 }
             }
-
-            if (!to_open.empty()) {
-                open_workspace(to_open);
-            }
-            if (pick_i >= 0 && in_menu && menu_win) {
-                std::string path = choose_file_dialog();
-                if (!path.empty()) {
-                    menu_win->run_js("window.set_file_path(" + std::to_string(pick_i) + ", '" + escape_js(path) + "');");
-                }
-            }
-            if (paste_i >= 0 && in_menu && menu_win) {
-                paste_clipboard(menu_win, paste_i);
+            if (need_reload) {
+                rebuild_panels(cfg_copy);
             }
         }
 
@@ -948,84 +893,31 @@ main(int argc, char* argv[])
 
             if (ev.type == SDL_KEYDOWN) {
                 SDL_Keycode sym = ev.key.keysym.sym;
-                bool ctrl = (SDL_GetModState() & KMOD_CTRL) != 0;
+                SDL_Keymod mod = SDL_GetModState();
+                bool ctrl = (mod & KMOD_CTRL) != 0;
+                bool shift = (mod & KMOD_SHIFT) != 0;
 
-                if (sym == SDLK_ESCAPE) {
+                if (ctrl && shift && sym == SDLK_q) {
                     running = false;
-                } else if (sym == SDLK_F1 && !in_menu) {
-                    open_menu();
-                } else if (sym == SDLK_F2 && !in_menu) {
-                    layout_grid(wins, screen_w, screen_h);
-                } else if (sym == SDLK_F5 && !in_menu) {
-                    for (auto& w : wins) {
-                        w->run_js("document.body.style.backgroundColor = '#222'; document.body.style.color = '#fff';");
-                    }
-                } else if (ctrl && sym == SDLK_v) {
-                    if (in_menu && menu_win) {
-                        paste_clipboard(menu_win, -1);
-                    } else if (!wins.empty() && wins.back()->m_browser) {
-                        wins.back()->m_browser->GetMainFrame()->Paste();
+                } else if (sym == SDLK_F5) {
+                    for (auto& p : panels) {
+                        if (p->m_browser) p->m_browser->Reload();
                     }
                 }
-            }
-
-            if (in_menu && menu_win && menu_win->m_browser) {
-                if (ev.type == SDL_MOUSEBUTTONDOWN && ev.button.button == SDL_BUTTON_LEFT) {
-                    SDL_RaiseWindow(window);
-                    SDL_SetWindowInputFocus(window);
-                    CefMouseEvent cev;
-                    cev.x = ev.button.x;
-                    cev.y = ev.button.y;
-                    menu_win->m_browser->GetHost()->SetFocus(true);
-                    menu_win->m_browser->GetHost()->SendMouseClickEvent(cev, MBT_LEFT, false, 1);
-                } else if (ev.type == SDL_MOUSEBUTTONUP && ev.button.button == SDL_BUTTON_LEFT) {
-                    CefMouseEvent cev;
-                    cev.x = ev.button.x;
-                    cev.y = ev.button.y;
-                    menu_win->m_browser->GetHost()->SendMouseClickEvent(cev, MBT_LEFT, true, 1);
-                } else if (ev.type == SDL_MOUSEMOTION) {
-                    CefMouseEvent cev;
-                    cev.x = ev.motion.x;
-                    cev.y = ev.motion.y;
-                    menu_win->m_browser->GetHost()->SendMouseMoveEvent(cev, false);
-                } else if (ev.type == SDL_MOUSEWHEEL) {
-                    int mx, my;
-                    SDL_GetMouseState(&mx, &my);
-                    CefMouseEvent cev;
-                    cev.x = mx;
-                    cev.y = my;
-                    menu_win->m_browser->GetHost()->SendMouseWheelEvent(cev, ev.wheel.x * 120, ev.wheel.y * 120);
-                }
-                continue;
             }
 
             if (ev.type == SDL_MOUSEBUTTONDOWN && ev.button.button == SDL_BUTTON_LEFT) {
                 int mx = ev.button.x;
                 int my = ev.button.y;
-                bool alt = (SDL_GetModState() & KMOD_ALT) != 0;
-
-                for (int i = static_cast<int>(wins.size()) - 1; i >= 0; --i) {
-                    auto w = wins[i];
-                    if (w->hit(mx, my)) {
-                        wins.erase(wins.begin() + i);
-                        wins.push_back(w);
-
-                        if (w->hit_resize(mx, my)) {
-                            resized = w;
-                            start_w = w->m_w;
-                            start_h = w->m_h;
-                            start_mx = mx;
-                            start_my = my;
-                        } else if (alt || w->hit_drag(mx, my)) {
-                            dragged = w;
-                            off_x = mx - w->m_x;
-                            off_y = my - w->m_y;
-                        } else if (w->m_browser) {
+                for (int i = static_cast<int>(panels.size()) - 1; i >= 0; --i) {
+                    auto& p = panels[i];
+                    if (p->hit(mx, my)) {
+                        if (p->m_browser) {
                             CefMouseEvent cev;
-                            cev.x = mx - w->m_x;
-                            cev.y = my - w->m_y;
-                            w->m_browser->GetHost()->SetFocus(true);
-                            w->m_browser->GetHost()->SendMouseClickEvent(cev, MBT_LEFT, false, 1);
+                            cev.x = mx - p->m_x;
+                            cev.y = my - p->m_y;
+                            p->m_browser->GetHost()->SetFocus(true);
+                            p->m_browser->GetHost()->SendMouseClickEvent(cev, MBT_LEFT, false, 1);
                         }
                         break;
                     }
@@ -1033,43 +925,35 @@ main(int argc, char* argv[])
             }
 
             if (ev.type == SDL_MOUSEBUTTONUP && ev.button.button == SDL_BUTTON_LEFT) {
-                if (dragged) {
-                    dragged = nullptr;
-                } else if (resized) {
-                    resized = nullptr;
-                } else if (!wins.empty() && wins.back()->m_browser) {
-                    auto active = wins.back();
-                    CefMouseEvent cev;
-                    cev.x = ev.button.x - active->m_x;
-                    cev.y = ev.button.y - active->m_y;
-                    active->m_browser->GetHost()->SendMouseClickEvent(cev, MBT_LEFT, true, 1);
+                int mx = ev.button.x;
+                int my = ev.button.y;
+                for (int i = static_cast<int>(panels.size()) - 1; i >= 0; --i) {
+                    auto& p = panels[i];
+                    if (p->hit(mx, my)) {
+                        if (p->m_browser) {
+                            CefMouseEvent cev;
+                            cev.x = mx - p->m_x;
+                            cev.y = my - p->m_y;
+                            p->m_browser->GetHost()->SendMouseClickEvent(cev, MBT_LEFT, true, 1);
+                        }
+                        break;
+                    }
                 }
             }
 
             if (ev.type == SDL_MOUSEMOTION) {
                 int mx = ev.motion.x;
                 int my = ev.motion.y;
-
-                if (dragged) {
-                    int max_x = std::max(0, screen_w - dragged->m_w);
-                    int max_y = std::max(0, screen_h - dragged->m_h);
-                    dragged->m_x = std::clamp(mx - off_x, 0, max_x);
-                    dragged->m_y = std::clamp(my - off_y, 0, max_y);
-                } else if (resized) {
-                    int max_w = screen_w - resized->m_x;
-                    int max_h = screen_h - resized->m_y;
-                    int nw = std::clamp(start_w + (mx - start_mx), 200, max_w);
-                    int nh = std::clamp(start_h + (my - start_my), 140, max_h);
-                    resized->resize(nw, nh);
-                } else {
-                    for (int i = static_cast<int>(wins.size()) - 1; i >= 0; --i) {
-                        if (wins[i]->hit(mx, my) && wins[i]->m_browser) {
+                for (int i = static_cast<int>(panels.size()) - 1; i >= 0; --i) {
+                    auto& p = panels[i];
+                    if (p->hit(mx, my)) {
+                        if (p->m_browser) {
                             CefMouseEvent cev;
-                            cev.x = mx - wins[i]->m_x;
-                            cev.y = my - wins[i]->m_y;
-                            wins[i]->m_browser->GetHost()->SendMouseMoveEvent(cev, false);
-                            break;
+                            cev.x = mx - p->m_x;
+                            cev.y = my - p->m_y;
+                            p->m_browser->GetHost()->SendMouseMoveEvent(cev, false);
                         }
+                        break;
                     }
                 }
             }
@@ -1077,12 +961,15 @@ main(int argc, char* argv[])
             if (ev.type == SDL_MOUSEWHEEL) {
                 int mx, my;
                 SDL_GetMouseState(&mx, &my);
-                for (int i = static_cast<int>(wins.size()) - 1; i >= 0; --i) {
-                    if (wins[i]->hit(mx, my) && wins[i]->m_browser) {
-                        CefMouseEvent cev;
-                        cev.x = mx - wins[i]->m_x;
-                        cev.y = my - wins[i]->m_y;
-                        wins[i]->m_browser->GetHost()->SendMouseWheelEvent(cev, ev.wheel.x * 120, ev.wheel.y * 120);
+                for (int i = static_cast<int>(panels.size()) - 1; i >= 0; --i) {
+                    auto& p = panels[i];
+                    if (p->hit(mx, my)) {
+                        if (p->m_browser) {
+                            CefMouseEvent cev;
+                            cev.x = mx - p->m_x;
+                            cev.y = my - p->m_y;
+                            p->m_browser->GetHost()->SendMouseWheelEvent(cev, ev.wheel.x * 120, ev.wheel.y * 120);
+                        }
                         break;
                     }
                 }
@@ -1098,26 +985,25 @@ main(int argc, char* argv[])
         glMatrixMode(GL_MODELVIEW);
         glLoadIdentity();
 
-        glClearColor(0.18f, 0.18f, 0.18f, 1.0f);
+        glClearColor(0.14f, 0.16f, 0.19f, 1.0f);
         glClear(GL_COLOR_BUFFER_BIT);
 
-        draw_background(bg_tex, screen_w, screen_h);
+        draw_quad_tex(bg_tex, 0, 0, screen_w, screen_h);
 
-        if (in_menu && menu_win) {
-            draw_window(menu_win, true, false);
-        } else {
-            for (size_t i = 0; i < wins.size(); ++i) {
-                draw_window(wins[i], i == wins.size() - 1, true);
-            }
+        for (auto& p : panels) {
+            p->update_tex();
+            draw_quad_tex(p->m_tex, p->m_x, p->m_y, p->m_w, p->m_h);
         }
 
         SDL_GL_SwapWindow(window);
     }
 
+    server_running = false;
     if (bg_tex) glDeleteTextures(1, &bg_tex);
-    if (menu_win && menu_win->m_browser) menu_win->m_browser->GetHost()->CloseBrowser(true);
-    menu_win = nullptr;
-    wins.clear();
+    for (auto& p : panels) {
+        if (p->m_browser) p->m_browser->GetHost()->CloseBrowser(true);
+    }
+    panels.clear();
     CefShutdown();
     SDL_GL_DeleteContext(gl_ctx);
     SDL_DestroyWindow(window);
