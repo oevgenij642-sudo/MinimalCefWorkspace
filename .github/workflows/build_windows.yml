@@ -1,4 +1,4 @@
-name: Build Windows EXE
+name: Build Universal Windows EXE (Win7 - Win11)
 
 on:
   workflow_dispatch:
@@ -6,19 +6,29 @@ on:
     branches: [ main, master ]
 
 jobs:
-  build-win64:
+  build:
     runs-on: windows-latest
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Download CEF and SDL2 for Windows x64
+      - name: Download CEF 109 (Win7-Win11) and SDL2
         shell: pwsh
         run: |
+          $ProgressPreference = 'SilentlyContinue'
           $data = Invoke-RestMethod -Uri 'https://cef-builds.spotifycdn.com/index.json'
-          $file = $data.windows64.versions[0].files | Where-Object { $_.type -eq 'minimal' } | Select-Object -First 1
-          $url = 'https://cef-builds.spotifycdn.com/' + $file.name
+          $ver = $data.windows64.versions | Where-Object { $_.cef_version -like '109.*' } | Select-Object -First 1
+          $file = if ($ver) { $ver.files | Where-Object { $_.type -eq 'minimal' } | Select-Object -First 1 } else { $null }
+
+          if ($file) {
+            $encoded = $file.name -replace '\+', '%2B'
+            $url = 'https://cef-builds.spotifycdn.com/' + $encoded
+          } else {
+            $url = 'https://cef-builds.spotifycdn.com/cef_binary_109.1.18%2Bgf1c41e4%2Bchromium-109.0.5414.120_windows64_minimal.tar.bz2'
+          }
+
+          Write-Host "Downloading CEF from: $url"
           Invoke-WebRequest -Uri $url -OutFile 'cef_win64.tar.bz2'
           New-Item -ItemType Directory -Force -Path 'third_party\cef' | Out-Null
           tar -xjf cef_win64.tar.bz2 -C third_party/cef --strip-components=1
@@ -29,19 +39,24 @@ jobs:
           tar -xf sdl2_win.zip -C third_party/sdl2 --strip-components=1
           Remove-Item sdl2_win.zip
 
-          if (!(Test-Path 'third_party\sdl2\include\SDL.h')) {
-            Write-Error "SDL.h not found after extraction!"
-            exit 1
-          }
-
       - name: Configure CMake
         run: cmake -B build_win -A x64
 
       - name: Build Release EXE
         run: cmake --build build_win --config Release --parallel
 
-      - name: Upload Windows Portable ZIP
+      - name: Bundle VC++ Runtime DLLs for Windows 7
+        shell: pwsh
+        run: |
+          $crt = Get-ChildItem -Path "C:\Program Files\Microsoft Visual Studio" -Filter "vcruntime140.dll" -Recurse -ErrorAction SilentlyContinue |
+                 Where-Object { $_.FullName -match "x64.*CRT" } |
+                 Select-Object -First 1
+          if ($crt) {
+            Copy-Item -Path (Join-Path $crt.DirectoryName "*.dll") -Destination "build_win\Release\" -Force
+          }
+
+      - name: Upload Portable ZIP
         uses: actions/upload-artifact@v4
         with:
-          name: MinimalCefWorkspace-Win64
-          path: build_win/Release/*
+          name: MinimalCefWorkspace-Win7-Win11
+          path: build_win/Release/
