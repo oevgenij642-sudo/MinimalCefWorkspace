@@ -67,6 +67,7 @@ struct item_spec {
     std::string start_dt;
     std::string end_dt;
     int refresh_min = 0;
+    int z = 0;
 };
 
 struct app_settings {
@@ -291,7 +292,8 @@ save_config(const std::string& base_dir, const app_settings& cfg)
         out << "item=" << it.type << "|" << it.x << "|" << it.y << "|"
             << it.w << "|" << it.h << "|" << it.target << "|"
             << (it.schedule_mode.empty() ? "always" : it.schedule_mode) << "|"
-            << it.start_dt << "|" << it.end_dt << "|" << it.refresh_min << "\n";
+            << it.start_dt << "|" << it.end_dt << "|" << it.refresh_min << "|"
+            << it.z << "\n";
     }
     out.flush();
 }
@@ -305,10 +307,10 @@ load_config(const std::string& base_dir)
 
     if (!in.is_open()) {
         cfg.items = {
-            {"url",   20,  20, 650, 390, "https://www.google.com",    "always", "", "", 0},
-            {"file",  690, 20, 650, 390, "demo_local.html",           "always", "", "", 0},
-            {"image", 20, 430, 650, 390, "background.png",            "always", "", "", 0},
-            {"url",   690, 430, 650, 390, "https://www.wikipedia.org", "always", "", "", 0}
+            {"url",   20,  20, 650, 390, "https://www.google.com",    "always", "", "", 0, 0},
+            {"file",  690, 20, 650, 390, "demo_local.html",           "always", "", "", 0, 1},
+            {"image", 20, 430, 650, 390, "background.png",            "always", "", "", 0, 2},
+            {"url",   690, 430, 650, 390, "https://www.wikipedia.org", "always", "", "", 0, 3}
         };
         save_config(base_dir, cfg);
         return cfg;
@@ -357,6 +359,7 @@ load_config(const std::string& base_dir)
                 if (parts.size() >= 8) it.start_dt = parts[7];
                 if (parts.size() >= 9) it.end_dt = parts[8];
                 if (parts.size() >= 10) it.refresh_min = std::max(0, std::atoi(parts[9].c_str()));
+                if (parts.size() >= 11) it.z = std::atoi(parts[10].c_str());
                 cfg.items.push_back(it);
             }
         }
@@ -384,7 +387,8 @@ serialize_state_json(const app_settings& cfg)
            << ",\"schedule_mode\":\"" << escape_json(it.schedule_mode) << "\""
            << ",\"start_dt\":\"" << escape_json(it.start_dt) << "\""
            << ",\"end_dt\":\"" << escape_json(it.end_dt) << "\""
-           << ",\"refresh_min\":" << it.refresh_min << "}";
+           << ",\"refresh_min\":" << it.refresh_min
+           << ",\"z\":" << it.z << "}";
         if (i + 1 < cfg.items.size()) ss << ",";
     }
     ss << "]}";
@@ -409,6 +413,7 @@ get_admin_html()
   }
   #stage {
     position: relative; width: 100vw; height: 100vh;
+    z-index: 1; isolation: isolate;
     background-color: #242830; background-size: 100% 100%;
     background-position: center; overflow: hidden; user-select: none;
   }
@@ -623,9 +628,10 @@ get_admin_html()
 
   function add_item(type) {
     const def = type === 'url' ? 'https://example.com' : (type === 'file' ? 'demo_local.html' : 'background.png');
+    const max_z = state.items.reduce((m, x) => Math.max(m, x.z || 0), 0);
     state.items.push({
       type, x: 60, y: 60, w: 420, h: 300, target: def,
-      schedule_mode: 'always', start_dt: '', end_dt: '', refresh_min: 0
+      schedule_mode: 'always', start_dt: '', end_dt: '', refresh_min: 0, z: max_z + 1
     });
     render_stage();
     open_item_modal(state.items.length - 1);
@@ -661,6 +667,7 @@ get_admin_html()
     el.style.top = Math.round(it.y * sy()) + 'px';
     el.style.width = Math.round(it.w * sx()) + 'px';
     el.style.height = Math.round(it.h * sy()) + 'px';
+    el.style.zIndex = String(it.z || 0);
     el.classList.toggle('sched-off', !is_active(it));
   }
 
@@ -677,6 +684,7 @@ get_admin_html()
       el.style.top = Math.round(it.y * sy()) + 'px';
       el.style.width = Math.round(it.w * sx()) + 'px';
       el.style.height = Math.round(it.h * sy()) + 'px';
+      el.style.zIndex = String(it.z || 0);
 
       if (it.type === 'image') {
         const img = document.createElement('img');
@@ -746,6 +754,26 @@ get_admin_html()
     document.getElementById('modal-bg').classList.remove('open');
   }
 
+  function set_z_front(i) {
+    const it = state.items[i];
+    if (!it) return;
+    const max_z = state.items.reduce((m, x) => Math.max(m, x.z || 0), 0);
+    it.z = max_z + 1;
+    const inp = document.getElementById('m-z');
+    if (inp) inp.value = it.z;
+    update_block_geom(i);
+  }
+
+  function set_z_back(i) {
+    const it = state.items[i];
+    if (!it) return;
+    const min_z = state.items.reduce((m, x) => Math.min(m, x.z || 0), 0);
+    it.z = min_z - 1;
+    const inp = document.getElementById('m-z');
+    if (inp) inp.value = it.z;
+    update_block_geom(i);
+  }
+
   function save_modal_item(i) {
     const it = state.items[i];
     if (it) {
@@ -759,6 +787,7 @@ get_admin_html()
       it.y = +document.getElementById('m-y').value;
       it.w = Math.max(80, +document.getElementById('m-w').value);
       it.h = Math.max(60, +document.getElementById('m-h').value);
+      it.z = parseInt(document.getElementById('m-z').value || '0', 10) || 0;
     }
     close_modal();
     apply_state();
@@ -810,6 +839,11 @@ get_admin_html()
         W:<input class="num" type="number" id="m-w">
         H:<input class="num" type="number" id="m-h">
       </div>
+      <div class="row"><label>Слой (Z):</label>
+        <input class="num" type="number" id="m-z">
+        <button type="button" onclick="set_z_back(${i})">Назад</button>
+        <button type="button" onclick="set_z_front(${i})">Вперёд</button>
+      </div>
       <div class="modal-foot">
         <button class="danger" onclick="del_item(${i})">Удалить</button>
         <button class="primary" onclick="save_modal_item(${i})">Сохранить</button>
@@ -826,6 +860,7 @@ get_admin_html()
     document.getElementById('m-y').value = it.y;
     document.getElementById('m-w').value = it.w;
     document.getElementById('m-h').value = it.h;
+    document.getElementById('m-z').value = it.z || 0;
 
     document.getElementById('modal-bg').classList.add('open');
 
@@ -860,6 +895,10 @@ get_admin_html()
     document.getElementById('m-y').oninput = (e) => { it.y = +e.target.value; update_block_geom(i); };
     document.getElementById('m-w').oninput = (e) => { it.w = Math.max(80, +e.target.value); update_block_geom(i); };
     document.getElementById('m-h').oninput = (e) => { it.h = Math.max(60, +e.target.value); update_block_geom(i); };
+    document.getElementById('m-z').oninput = (e) => {
+      it.z = parseInt(e.target.value || '0', 10) || 0;
+      update_block_geom(i);
+    };
   }
 
   function open_screen_modal() {
@@ -933,7 +972,8 @@ get_admin_html()
         it.schedule_mode || 'always',
         encodeURIComponent(it.start_dt || ''),
         encodeURIComponent(it.end_dt || ''),
-        it.refresh_min || 0
+        it.refresh_min || 0,
+        it.z || 0
       ].join('|'));
     });
     const r = await fetch('/api/apply', { method: 'POST', body: lines.join('\n') });
@@ -1180,6 +1220,7 @@ http_server_loop(int port, std::string base_dir)
                             if (pts.size() >= 8) it.start_dt = url_decode(pts[7]);
                             if (pts.size() >= 9) it.end_dt = url_decode(pts[8]);
                             if (pts.size() >= 10) it.refresh_min = std::max(0, std::atoi(pts[9].c_str()));
+                            if (pts.size() >= 11) it.z = std::atoi(pts[10].c_str());
                             next_cfg.items.push_back(it);
                         }
                     }
@@ -1600,6 +1641,11 @@ main(int argc, char* argv[])
                 CefBrowserHost::CreateBrowser(info, item, url, bset, nullptr, nullptr);
             }
         }
+
+        std::stable_sort(panels.begin(), panels.end(),
+            [](const CefRefPtr<panel_item>& a, const CefRefPtr<panel_item>& b) {
+                return a->m_spec.z < b->m_spec.z;
+            });
     };
 
     {
