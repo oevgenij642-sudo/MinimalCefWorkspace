@@ -1,7 +1,11 @@
 cmake_minimum_required(VERSION 3.18)
 project(MinimalCefWorkspace LANGUAGES C CXX)
 
-set(CMAKE_CXX_STANDARD 20)
+if(WIN32)
+    set(CMAKE_CXX_STANDARD 17)
+else()
+    set(CMAKE_CXX_STANDARD 20)
+endif()
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 if(NOT CMAKE_BUILD_TYPE)
@@ -47,6 +51,7 @@ target_include_directories(MinimalCefWorkspace PRIVATE
 )
 
 if(WIN32)
+    target_compile_definitions(MinimalCefWorkspace PRIVATE _WIN32_WINNT=0x0601 WINVER=0x0601)
     target_compile_options(MinimalCefWorkspace PRIVATE /utf-8 /wd4996)
 
     target_link_libraries(MinimalCefWorkspace PRIVATE

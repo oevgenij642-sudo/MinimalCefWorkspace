@@ -15,6 +15,8 @@
 #include <ctime>
 #include <cmath>
 #include <chrono>
+#include <set>
+#include <random>
 
 #define STB_IMAGE_IMPLEMENTATION
 #include "stb_image.h"
@@ -22,6 +24,10 @@
 #define SDL_MAIN_HANDLED
 #include <SDL.h>
 #include <SDL_opengl.h>
+
+#ifndef GL_BGRA
+#define GL_BGRA 0x80E1
+#endif
 
 #ifdef _WIN32
 #include <winsock2.h>
@@ -39,6 +45,7 @@ using sock_t = int;
 #define INVALID_SOCK (-1)
 #endif
 
+#include "include/cef_version.h"
 #include "include/cef_app.h"
 #include "include/cef_client.h"
 #include "include/cef_render_handler.h"
@@ -59,6 +66,7 @@ struct item_spec {
     std::string schedule_mode = "always";
     std::string start_dt;
     std::string end_dt;
+    int refresh_min = 0;
 };
 
 struct app_settings {
@@ -75,6 +83,71 @@ std::mutex state_mtx;
 app_settings global_cfg;
 bool reload_requested = false;
 std::atomic<bool> server_running{true};
+
+std::mutex auth_mtx;
+std::set<std::string> active_sessions;
+
+bool
+ends_with_icase(const std::string& str, const std::string& suf)
+{
+    if (str.size() < suf.size()) return false;
+    size_t off = str.size() - suf.size();
+    for (size_t i = 0; i < suf.size(); ++i) {
+        if (std::tolower(static_cast<unsigned char>(str[off + i])) !=
+            std::tolower(static_cast<unsigned char>(suf[i]))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+std::string
+generate_session_token()
+{
+    static const char* hex = "0123456789abcdef";
+    std::random_device rd;
+    std::mt19937_64 gen(rd());
+    std::uniform_int_distribution<uint64_t> dis;
+    std::string tok;
+    tok.reserve(32);
+    for (int k = 0; k < 2; ++k) {
+        uint64_t v = dis(gen);
+        for (int i = 0; i < 16; ++i) {
+            tok.push_back(hex[(v >> (i * 4)) & 0xF]);
+        }
+    }
+    return tok;
+}
+
+std::string
+extract_session_cookie(const std::string& hdrs)
+{
+    std::string low = hdrs;
+    std::transform(low.begin(), low.end(), low.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    size_t pos = low.find("cookie:");
+    if (pos == std::string::npos) return "";
+    size_t line_end = hdrs.find("\r\n", pos);
+    std::string line = hdrs.substr(pos + 7, line_end == std::string::npos ? std::string::npos : line_end - (pos + 7));
+    size_t sid_pos = line.find("sid=");
+    if (sid_pos == std::string::npos) return "";
+    size_t val_start = sid_pos + 4;
+    size_t val_end = line.find_first_of("; \r\n", val_start);
+    return line.substr(val_start, val_end == std::string::npos ? std::string::npos : val_end - val_start);
+}
+
+bool
+is_request_authed(const std::string& hdrs)
+{
+    {
+        std::lock_guard<std::mutex> lock(state_mtx);
+        if (global_cfg.auth_pass.empty()) return true;
+    }
+    std::string sid = extract_session_cookie(hdrs);
+    if (sid.empty()) return false;
+    std::lock_guard<std::mutex> lock(auth_mtx);
+    return active_sessions.count(sid) > 0;
+}
 
 std::string
 current_local_iso_minute()
@@ -100,25 +173,6 @@ is_item_active(const item_spec& it, const std::string& now_iso)
     if (!it.start_dt.empty() && now_iso < it.start_dt) return false;
     if (!it.end_dt.empty() && now_iso >= it.end_dt) return false;
     return true;
-}
-
-std::string
-base64_encode(const std::string& in)
-{
-    static const char* tbl = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    std::string out;
-    int val = 0, valb = -6;
-    for (unsigned char c : in) {
-        val = (val << 8) + c;
-        valb += 8;
-        while (valb >= 0) {
-            out.push_back(tbl[(val >> valb) & 0x3F]);
-            valb -= 6;
-        }
-    }
-    if (valb > -6) out.push_back(tbl[((val << 8) >> (valb + 8)) & 0x3F]);
-    while (out.size() % 4) out.push_back('=');
-    return out;
 }
 
 std::string
@@ -178,18 +232,15 @@ sanitize_filename(const std::string& raw)
 std::string
 guess_mime(const std::string& path)
 {
-    std::string low = path;
-    std::transform(low.begin(), low.end(), low.begin(),
-                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-    if (low.ends_with(".png")) return "image/png";
-    if (low.ends_with(".jpg") || low.ends_with(".jpeg")) return "image/jpeg";
-    if (low.ends_with(".bmp")) return "image/bmp";
-    if (low.ends_with(".gif")) return "image/gif";
-    if (low.ends_with(".webp")) return "image/webp";
-    if (low.ends_with(".svg")) return "image/svg+xml";
-    if (low.ends_with(".html") || low.ends_with(".htm")) return "text/html; charset=utf-8";
-    if (low.ends_with(".css")) return "text/css; charset=utf-8";
-    if (low.ends_with(".js")) return "application/javascript; charset=utf-8";
+    if (ends_with_icase(path, ".png")) return "image/png";
+    if (ends_with_icase(path, ".jpg") || ends_with_icase(path, ".jpeg")) return "image/jpeg";
+    if (ends_with_icase(path, ".bmp")) return "image/bmp";
+    if (ends_with_icase(path, ".gif")) return "image/gif";
+    if (ends_with_icase(path, ".webp")) return "image/webp";
+    if (ends_with_icase(path, ".svg")) return "image/svg+xml";
+    if (ends_with_icase(path, ".html") || ends_with_icase(path, ".htm")) return "text/html; charset=utf-8";
+    if (ends_with_icase(path, ".css")) return "text/css; charset=utf-8";
+    if (ends_with_icase(path, ".js")) return "application/javascript; charset=utf-8";
     return "application/octet-stream";
 }
 
@@ -240,7 +291,7 @@ save_config(const std::string& base_dir, const app_settings& cfg)
         out << "item=" << it.type << "|" << it.x << "|" << it.y << "|"
             << it.w << "|" << it.h << "|" << it.target << "|"
             << (it.schedule_mode.empty() ? "always" : it.schedule_mode) << "|"
-            << it.start_dt << "|" << it.end_dt << "\n";
+            << it.start_dt << "|" << it.end_dt << "|" << it.refresh_min << "\n";
     }
     out.flush();
 }
@@ -254,10 +305,10 @@ load_config(const std::string& base_dir)
 
     if (!in.is_open()) {
         cfg.items = {
-            {"url",   20,  20, 650, 390, "https://www.google.com", "always", "", ""},
-            {"file",  690, 20, 650, 390, "demo_local.html",        "always", "", ""},
-            {"image", 20, 430, 650, 390, "background.png",         "always", "", ""},
-            {"url",   690, 430, 650, 390, "https://www.wikipedia.org", "always", "", ""}
+            {"url",   20,  20, 650, 390, "https://www.google.com",    "always", "", "", 0},
+            {"file",  690, 20, 650, 390, "demo_local.html",           "always", "", "", 0},
+            {"image", 20, 430, 650, 390, "background.png",            "always", "", "", 0},
+            {"url",   690, 430, 650, 390, "https://www.wikipedia.org", "always", "", "", 0}
         };
         save_config(base_dir, cfg);
         return cfg;
@@ -305,6 +356,7 @@ load_config(const std::string& base_dir)
                 if (parts.size() >= 7 && !parts[6].empty()) it.schedule_mode = parts[6];
                 if (parts.size() >= 8) it.start_dt = parts[7];
                 if (parts.size() >= 9) it.end_dt = parts[8];
+                if (parts.size() >= 10) it.refresh_min = std::max(0, std::atoi(parts[9].c_str()));
                 cfg.items.push_back(it);
             }
         }
@@ -331,7 +383,8 @@ serialize_state_json(const app_settings& cfg)
            << ",\"target\":\"" << escape_json(it.target) << "\""
            << ",\"schedule_mode\":\"" << escape_json(it.schedule_mode) << "\""
            << ",\"start_dt\":\"" << escape_json(it.start_dt) << "\""
-           << ",\"end_dt\":\"" << escape_json(it.end_dt) << "\"}";
+           << ",\"end_dt\":\"" << escape_json(it.end_dt) << "\""
+           << ",\"refresh_min\":" << it.refresh_min << "}";
         if (i + 1 < cfg.items.size()) ss << ",";
     }
     ss << "]}";
@@ -376,13 +429,12 @@ get_admin_html()
   button.warn { background: #b87a14; border-color: #e09c2b; font-weight: bold; }
   button.danger { background: #8a2c2c; border-color: #b84242; }
   button.danger:hover { background: #a83535; }
-  .edit-only { display: none; }
+  .edit-only, .auth-only { display: none; }
+  .authed .auth-only { display: inline-block; }
   .editing .edit-only { display: inline-block; }
   #status { font-size: 12px; color: #7cd992; margin-right: 4px; }
 
   .blk { position: absolute; overflow: hidden; }
-  .editing .blk { outline: 2px solid #5aa2e0; }
-  .editing .blk:hover { outline-color: #f0b429; }
   .blk.sched-off { opacity: 0.35; }
   body:not(.editing) .blk.sched-off { display: none; }
   .blk iframe, .blk img {
@@ -390,33 +442,26 @@ get_admin_html()
   }
   body.dragging iframe { pointer-events: none; }
   .blk .overlay {
-    display: none; position: absolute; top: 0; left: 0; right: 0; height: 24px;
-    background: rgba(20, 30, 45, 0.85); border-bottom: 1px solid #5aa2e0;
-    color: #fff; font-size: 11px; padding: 0 4px 0 6px; cursor: move;
-    align-items: center; justify-content: space-between; gap: 6px; z-index: 5;
+    display: none; pointer-events: none;
+    position: absolute; inset: 0; z-index: 5;
+    border: 2px dashed #5aa2e0; background: rgba(20, 30, 45, 0.14);
+    cursor: move;
   }
-  .editing .blk .overlay { display: flex; }
-  .blk .overlay .lbl {
-    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-  }
-  .blk .gear-btn {
-    padding: 1px 6px; font-size: 12px; line-height: 16px;
-    background: #353b45; border: 1px solid #6a7382; color: #fff; cursor: pointer;
-  }
-  .blk .gear-btn:hover { background: #f0b429; color: #000; border-color: #f0b429; }
+  .editing .blk .overlay { display: block; pointer-events: auto; }
+  .editing .blk:hover .overlay { border-color: #f0b429; background: rgba(240, 180, 41, 0.16); }
   .blk .rsz {
     display: none; position: absolute; right: 0; bottom: 0; width: 14px; height: 14px;
-    background: #f0b429; cursor: nwse-resize; z-index: 5;
+    background: #f0b429; cursor: nwse-resize; z-index: 6;
   }
   .editing .blk .rsz { display: block; }
 
   .modal-bg {
     display: none; position: fixed; inset: 0; z-index: 200;
-    background: rgba(0, 0, 0, 0.6); align-items: center; justify-content: center;
+    background: rgba(0, 0, 0, 0.65); align-items: center; justify-content: center;
   }
   .modal-bg.open { display: flex; }
   .modal {
-    width: 400px; background: #1e2228; border: 1px solid #48505e;
+    width: 410px; background: #1e2228; border: 1px solid #48505e;
     border-radius: 6px; padding: 14px 16px; display: flex; flex-direction: column; gap: 10px;
     box-shadow: 0 8px 28px rgba(0,0,0,0.7);
   }
@@ -425,8 +470,8 @@ get_admin_html()
     border-bottom: 1px solid #353b45; padding-bottom: 8px; font-weight: bold;
   }
   .row { display: flex; gap: 8px; align-items: center; }
-  .row label { width: 82px; color: #bbb; font-size: 12px; flex-shrink: 0; }
-  input[type="text"], input[type="number"], input[type="datetime-local"], select {
+  .row label { width: 112px; color: #bbb; font-size: 12px; flex-shrink: 0; }
+  input[type="text"], input[type="password"], input[type="number"], input[type="datetime-local"], select {
     flex: 1; padding: 5px 7px; background: #121418; color: #fff;
     border: 1px solid #4d5563; border-radius: 2px; font-family: Consolas, monospace; font-size: 12px;
     min-width: 0;
@@ -436,6 +481,7 @@ get_admin_html()
     display: flex; justify-content: space-between; margin-top: 6px;
     border-top: 1px solid #353b45; padding-top: 10px;
   }
+  .err { color: #ff6b6b; font-size: 12px; min-height: 16px; }
 </style>
 </head>
 <body>
@@ -446,8 +492,9 @@ get_admin_html()
     <button class="edit-only" onclick="add_item('image')">+ Картинка</button>
     <button class="edit-only" onclick="open_screen_modal()">Фон / Экран</button>
     <button class="primary edit-only" onclick="apply_state()">Сохранить</button>
-    <button id="toggle-btn" class="warn" onclick="toggle_edit()">Редактировать</button>
-    <button class="danger" onclick="reboot_pc()">Перезагрузить ПК</button>
+    <button id="toggle-btn" class="warn" onclick="on_edit_click()">Редактировать</button>
+    <button class="danger auth-only" onclick="reboot_pc()">Перезагрузить ПК</button>
+    <button class="auth-only" onclick="do_logout()">Выйти</button>
   </div>
 
   <div id="stage"></div>
@@ -459,6 +506,7 @@ get_admin_html()
 <script>
   let state = { width: 1360, height: 840, background: 'background.png', items: [] };
   let edit_mode = false;
+  let is_authed = false;
 
   function sx() { return window.innerWidth / state.width; }
   function sy() { return window.innerHeight / state.height; }
@@ -489,11 +537,82 @@ get_admin_html()
     setTimeout(() => { if (st.textContent === msg) st.textContent = ''; }, 2500);
   }
 
-  function toggle_edit() {
+  function sync_auth_ui() {
+    document.body.classList.toggle('authed', is_authed);
+    if (!is_authed && edit_mode) {
+      edit_mode = false;
+      document.body.classList.remove('editing');
+      document.getElementById('toggle-btn').textContent = 'Редактировать';
+      close_modal();
+    }
+  }
+
+  async function check_auth() {
+    const r = await fetch('/api/auth');
+    if (r.ok) {
+      const data = await r.json();
+      is_authed = !!data.authenticated;
+      sync_auth_ui();
+    }
+  }
+
+  function on_edit_click() {
+    if (!is_authed) {
+      open_login_modal();
+      return;
+    }
     edit_mode = !edit_mode;
     document.body.classList.toggle('editing', edit_mode);
     document.getElementById('toggle-btn').textContent = edit_mode ? 'Готово' : 'Редактировать';
     if (!edit_mode) close_modal();
+  }
+
+  function open_login_modal() {
+    const box = document.getElementById('modal-box');
+    box.innerHTML = `
+      <div class="modal-hdr">
+        <span>Авторизация администратора</span>
+        <button onclick="close_modal()">✕</button>
+      </div>
+      <form onsubmit="event.preventDefault();submit_login();" style="display:flex;flex-direction:column;gap:10px;">
+        <div class="row"><label>Логин:</label><input type="text" id="l-user" value="admin" autocomplete="username"></div>
+        <div class="row"><label>Пароль:</label><input type="password" id="l-pass" autocomplete="current-password"></div>
+        <div class="err" id="l-err"></div>
+        <div class="modal-foot">
+          <button type="button" onclick="close_modal()">Отмена</button>
+          <button type="submit" class="primary">Войти</button>
+        </div>
+      </form>
+    `;
+    document.getElementById('modal-bg').classList.add('open');
+    setTimeout(() => { const el = document.getElementById('l-pass'); if (el) el.focus(); }, 30);
+  }
+
+  async function submit_login() {
+    const u = document.getElementById('l-user').value;
+    const p = document.getElementById('l-pass').value;
+    const r = await fetch('/api/login', {
+      method: 'POST',
+      body: 'user=' + encodeURIComponent(u) + '\npass=' + encodeURIComponent(p)
+    });
+    if (r.ok) {
+      is_authed = true;
+      sync_auth_ui();
+      close_modal();
+      edit_mode = true;
+      document.body.classList.add('editing');
+      document.getElementById('toggle-btn').textContent = 'Готово';
+      show_status('Вход выполнен');
+    } else {
+      document.getElementById('l-err').textContent = 'Неверный логин или пароль';
+    }
+  }
+
+  async function do_logout() {
+    await fetch('/api/logout', { method: 'POST' });
+    is_authed = false;
+    sync_auth_ui();
+    show_status('Вы вышли из системы');
   }
 
   async function load_state() {
@@ -506,7 +625,7 @@ get_admin_html()
     const def = type === 'url' ? 'https://example.com' : (type === 'file' ? 'demo_local.html' : 'background.png');
     state.items.push({
       type, x: 60, y: 60, w: 420, h: 300, target: def,
-      schedule_mode: 'always', start_dt: '', end_dt: ''
+      schedule_mode: 'always', start_dt: '', end_dt: '', refresh_min: 0
     });
     render_stage();
     open_item_modal(state.items.length - 1);
@@ -524,6 +643,7 @@ get_admin_html()
     const r = await fetch('/api/upload?name=' + encodeURIComponent(file.name), {
       method: 'POST', body: file
     });
+    if (r.status === 401) { is_authed = false; sync_auth_ui(); open_login_modal(); return; }
     if (r.ok) {
       const data = await r.json();
       show_status('Загружено!');
@@ -542,9 +662,6 @@ get_admin_html()
     el.style.width = Math.round(it.w * sx()) + 'px';
     el.style.height = Math.round(it.h * sy()) + 'px';
     el.classList.toggle('sched-off', !is_active(it));
-    const lbl = document.getElementById('lbl-' + i);
-    const badge = it.schedule_mode === 'range' ? '⏱ ' : '';
-    if (lbl) lbl.textContent = badge + '#' + (i + 1) + ' [' + it.type + '] ' + it.target;
   }
 
   function render_stage() {
@@ -575,25 +692,21 @@ get_admin_html()
 
       const ov = document.createElement('div');
       ov.className = 'overlay';
-      const badge = it.schedule_mode === 'range' ? '⏱ ' : '';
-      ov.innerHTML = `<span class="lbl" id="lbl-${i}"></span><button class="gear-btn" title="Настройки">⚙</button>`;
-      ov.querySelector('.lbl').textContent = badge + '#' + (i + 1) + ' [' + it.type + '] ' + it.target;
-
-      const gear = ov.querySelector('.gear-btn');
-      gear.onmousedown = (e) => e.stopPropagation();
-      gear.onclick = (e) => {
-        e.stopPropagation();
-        open_item_modal(i);
-      };
+      ov.title = 'Перетаскивайте за любое место; двойной клик — настройки';
 
       const start_drag = (e, is_rsz) => {
-        if (!edit_mode) return;
+        if (!edit_mode || e.button !== 0) return;
         e.stopPropagation();
-        document.body.classList.add('dragging');
         const startX = e.clientX, startY = e.clientY;
         const ox = it.x, oy = it.y, ow = it.w, oh = it.h;
+        let dragging = false;
 
         window.onmousemove = (me) => {
+          if (!dragging && Math.abs(me.clientX - startX) < 3 && Math.abs(me.clientY - startY) < 3) return;
+          if (!dragging) {
+            dragging = true;
+            document.body.classList.add('dragging');
+          }
           const dx = Math.round((me.clientX - startX) / sx());
           const dy = Math.round((me.clientY - startY) / sy());
           if (is_rsz) {
@@ -613,6 +726,11 @@ get_admin_html()
       };
 
       ov.onmousedown = (e) => start_drag(e, false);
+      ov.ondblclick = (e) => {
+        if (!edit_mode) return;
+        e.stopPropagation();
+        open_item_modal(i);
+      };
 
       const rsz = document.createElement('div');
       rsz.className = 'rsz';
@@ -636,6 +754,7 @@ get_admin_html()
       it.schedule_mode = document.getElementById('m-sched').value;
       it.start_dt = document.getElementById('m-start').value;
       it.end_dt = document.getElementById('m-end').value;
+      it.refresh_min = Math.max(0, parseInt(document.getElementById('m-refresh').value || '0', 10) || 0);
       it.x = +document.getElementById('m-x').value;
       it.y = +document.getElementById('m-y').value;
       it.w = Math.max(80, +document.getElementById('m-w').value);
@@ -659,7 +778,7 @@ get_admin_html()
         <select id="m-type">
           <option value="url">Ссылка (URL)</option>
           <option value="file">HTML файл</option>
-          <option value="image">Картинка</option>
+          <option value="image">Картинка / GIF</option>
         </select>
       </div>
       <div class="row"><label>${it.type==='url'?'URL:':'Файл:'}</label>
@@ -669,6 +788,10 @@ get_admin_html()
       <div class="row"><label>Загрузить:</label>
         <input type="file" id="m-upload" accept="${accept}">
       </div>` : ''}
+      <div class="row" style="display:${it.type==='image'?'none':'flex'}">
+        <label>Обновлять (мин):</label>
+        <input type="number" min="0" id="m-refresh" title="0 — выключено">
+      </div>
       <div class="row"><label>Показ:</label>
         <select id="m-sched">
           <option value="always">Всегда</option>
@@ -695,6 +818,7 @@ get_admin_html()
 
     document.getElementById('m-type').value = it.type;
     document.getElementById('m-target').value = it.target;
+    document.getElementById('m-refresh').value = it.refresh_min || 0;
     document.getElementById('m-sched').value = it.schedule_mode || 'always';
     document.getElementById('m-start').value = it.start_dt || '';
     document.getElementById('m-end').value = it.end_dt || '';
@@ -710,10 +834,8 @@ get_admin_html()
       render_stage();
       open_item_modal(i);
     };
-    document.getElementById('m-target').oninput = (e) => {
-      it.target = e.target.value;
-      update_block_geom(i);
-    };
+    document.getElementById('m-target').oninput = (e) => { it.target = e.target.value; };
+    document.getElementById('m-refresh').oninput = (e) => { it.refresh_min = Math.max(0, +e.target.value || 0); };
     document.getElementById('m-sched').onchange = (e) => {
       it.schedule_mode = e.target.value;
       document.getElementById('m-sched-box').style.display = it.schedule_mode === 'range' ? 'flex' : 'none';
@@ -810,10 +932,17 @@ get_admin_html()
         encodeURIComponent(it.target),
         it.schedule_mode || 'always',
         encodeURIComponent(it.start_dt || ''),
-        encodeURIComponent(it.end_dt || '')
+        encodeURIComponent(it.end_dt || ''),
+        it.refresh_min || 0
       ].join('|'));
     });
     const r = await fetch('/api/apply', { method: 'POST', body: lines.join('\n') });
+    if (r.status === 401) {
+      is_authed = false;
+      sync_auth_ui();
+      open_login_modal();
+      return;
+    }
     if (r.ok) {
       show_status('Сохранено!');
       render_stage();
@@ -824,12 +953,19 @@ get_admin_html()
 
   async function reboot_pc() {
     if (!confirm('Точно перезагрузить компьютер, на котором запущена панель?')) return;
-    await fetch('/api/reboot', { method: 'POST' });
+    const r = await fetch('/api/reboot', { method: 'POST' });
+    if (r.status === 401) {
+      is_authed = false;
+      sync_auth_ui();
+      open_login_modal();
+      return;
+    }
     show_status('Команда перезагрузки отправлена...');
   }
 
   window.onresize = () => render_stage();
   setInterval(() => state.items.forEach((_, i) => update_block_geom(i)), 15000);
+  check_auth();
   load_state();
 </script>
 </body>
@@ -878,8 +1014,9 @@ http_server_loop(int port, std::string base_dir)
             if (req.size() > 65536) break;
         }
 
+        std::string hdrs;
         if (hdr_end != std::string::npos) {
-            std::string hdrs = req.substr(0, hdr_end);
+            hdrs = req.substr(0, hdr_end);
             std::string low_hdrs = hdrs;
             std::transform(low_hdrs.begin(), low_hdrs.end(), low_hdrs.begin(),
                            [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
@@ -895,70 +1032,81 @@ http_server_loop(int port, std::string base_dir)
             }
         }
 
-        std::string expected_auth;
-        {
-            std::lock_guard<std::mutex> lock(state_mtx);
-            if (!global_cfg.auth_pass.empty()) {
-                expected_auth = "Basic " + base64_encode(global_cfg.auth_user + ":" + global_cfg.auth_pass);
-            }
-        }
-
-        if (!expected_auth.empty() && hdr_end != std::string::npos) {
-            std::string hdrs = req.substr(0, hdr_end);
-            std::string low_hdrs = hdrs;
-            std::transform(low_hdrs.begin(), low_hdrs.end(), low_hdrs.begin(),
-                           [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-
-            bool authed = false;
-            size_t apos = low_hdrs.find("authorization:");
-            if (apos != std::string::npos) {
-                size_t line_end = hdrs.find("\r\n", apos);
-                std::string val = hdrs.substr(apos + 14, line_end - (apos + 14));
-                while (!val.empty() && (val.front() == ' ' || val.front() == '\t')) val.erase(val.begin());
-                if (val == expected_auth) authed = true;
-            }
-
-            if (!authed) {
-                std::string unauth =
-                    "HTTP/1.1 401 Unauthorized\r\n"
-                    "WWW-Authenticate: Basic realm=\"MinimalCefWorkspace\"\r\n"
-                    "Content-Type: text/plain\r\n"
-                    "Content-Length: 12\r\n"
-                    "Connection: close\r\n\r\n"
-                    "Unauthorized";
-                send(cli, unauth.c_str(), static_cast<int>(unauth.size()), 0);
-                CLOSE_SOCK(cli);
-                continue;
-            }
-        }
-
         std::string status = "200 OK";
         std::string ctype = "text/html; charset=utf-8";
+        std::string extra_headers;
         std::string body;
 
-        if (req.rfind("GET /api/state", 0) == 0) {
+        if (req.rfind("GET /api/auth", 0) == 0) {
+            ctype = "application/json; charset=utf-8";
+            body = is_request_authed(hdrs) ? "{\"authenticated\":true}" : "{\"authenticated\":false}";
+        } else if (req.rfind("POST /api/login", 0) == 0 && hdr_end != std::string::npos) {
+            std::string payload = req.substr(hdr_end + 4);
+            std::stringstream ss(payload);
+            std::string line, u, p;
+            while (std::getline(ss, line)) {
+                while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
+                if (line.rfind("user=", 0) == 0) u = url_decode(line.substr(5));
+                else if (line.rfind("pass=", 0) == 0) p = url_decode(line.substr(5));
+            }
+            bool ok = false;
+            {
+                std::lock_guard<std::mutex> lock(state_mtx);
+                if (global_cfg.auth_pass.empty() || (u == global_cfg.auth_user && p == global_cfg.auth_pass)) {
+                    ok = true;
+                }
+            }
+            ctype = "application/json; charset=utf-8";
+            if (ok) {
+                std::string tok = generate_session_token();
+                {
+                    std::lock_guard<std::mutex> lock(auth_mtx);
+                    active_sessions.insert(tok);
+                }
+                extra_headers = "Set-Cookie: sid=" + tok + "; Path=/; HttpOnly; SameSite=Lax\r\n";
+                body = "{\"ok\":true}";
+            } else {
+                status = "401 Unauthorized";
+                body = "{\"ok\":false}";
+            }
+        } else if (req.rfind("POST /api/logout", 0) == 0) {
+            std::string sid = extract_session_cookie(hdrs);
+            if (!sid.empty()) {
+                std::lock_guard<std::mutex> lock(auth_mtx);
+                active_sessions.erase(sid);
+            }
+            extra_headers = "Set-Cookie: sid=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax\r\n";
+            ctype = "application/json; charset=utf-8";
+            body = "{\"ok\":true}";
+        } else if (req.rfind("GET /api/state", 0) == 0) {
             ctype = "application/json; charset=utf-8";
             std::lock_guard<std::mutex> lock(state_mtx);
             body = serialize_state_json(global_cfg);
         } else if (req.rfind("POST /api/upload", 0) == 0 && hdr_end != std::string::npos) {
-            size_t line_end = req.find("\r\n");
-            std::string first_line = req.substr(0, line_end);
-            std::string fname = "upload.bin";
-            size_t npos = first_line.find("name=");
-            if (npos != std::string::npos) {
-                size_t endp = first_line.find_first_of(" &", npos + 5);
-                fname = sanitize_filename(url_decode(first_line.substr(npos + 5, endp - (npos + 5))));
+            if (!is_request_authed(hdrs)) {
+                status = "401 Unauthorized";
+                ctype = "application/json; charset=utf-8";
+                body = "{\"error\":\"unauthorized\"}";
+            } else {
+                size_t line_end = req.find("\r\n");
+                std::string first_line = req.substr(0, line_end);
+                std::string fname = "upload.bin";
+                size_t npos = first_line.find("name=");
+                if (npos != std::string::npos) {
+                    size_t endp = first_line.find_first_of(" &", npos + 5);
+                    fname = sanitize_filename(url_decode(first_line.substr(npos + 5, endp - (npos + 5))));
+                }
+
+                std::error_code ec;
+                fs::create_directories(base_dir + "uploads", ec);
+                std::string rel_path = "uploads/" + fname;
+                std::ofstream out(base_dir + rel_path, std::ios::binary);
+                out.write(req.data() + hdr_end + 4, static_cast<std::streamsize>(req.size() - (hdr_end + 4)));
+                out.close();
+
+                ctype = "application/json; charset=utf-8";
+                body = "{\"path\":\"" + escape_json(rel_path) + "\"}";
             }
-
-            std::error_code ec;
-            fs::create_directories(base_dir + "uploads", ec);
-            std::string rel_path = "uploads/" + fname;
-            std::ofstream out(base_dir + rel_path, std::ios::binary);
-            out.write(req.data() + hdr_end + 4, static_cast<std::streamsize>(req.size() - (hdr_end + 4)));
-            out.close();
-
-            ctype = "application/json; charset=utf-8";
-            body = "{\"path\":\"" + escape_json(rel_path) + "\"}";
         } else if (req.rfind("GET /media/", 0) == 0) {
             size_t sp = req.find(' ', 11);
             std::string rel = url_decode(req.substr(11, sp - 11));
@@ -978,79 +1126,92 @@ http_server_loop(int port, std::string base_dir)
                 }
             }
         } else if (req.rfind("POST /api/apply", 0) == 0 && hdr_end != std::string::npos) {
-            std::string payload = req.substr(hdr_end + 4);
-            std::stringstream ss(payload);
-            std::string line;
+            if (!is_request_authed(hdrs)) {
+                status = "401 Unauthorized";
+                ctype = "application/json; charset=utf-8";
+                body = "{\"error\":\"unauthorized\"}";
+            } else {
+                std::string payload = req.substr(hdr_end + 4);
+                std::stringstream ss(payload);
+                std::string line;
 
-            app_settings next_cfg;
-            {
-                std::lock_guard<std::mutex> lock(state_mtx);
-                next_cfg.port = global_cfg.port;
-                next_cfg.width = global_cfg.width;
-                next_cfg.height = global_cfg.height;
-                next_cfg.background = global_cfg.background;
-                next_cfg.auth_user = global_cfg.auth_user;
-                next_cfg.auth_pass = global_cfg.auth_pass;
-            }
+                app_settings next_cfg;
+                {
+                    std::lock_guard<std::mutex> lock(state_mtx);
+                    next_cfg.port = global_cfg.port;
+                    next_cfg.width = global_cfg.width;
+                    next_cfg.height = global_cfg.height;
+                    next_cfg.background = global_cfg.background;
+                    next_cfg.auth_user = global_cfg.auth_user;
+                    next_cfg.auth_pass = global_cfg.auth_pass;
+                }
 
-            while (std::getline(ss, line)) {
-                while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
-                size_t eq = line.find('=');
-                if (eq == std::string::npos) continue;
-                std::string k = line.substr(0, eq);
-                std::string v = line.substr(eq + 1);
+                while (std::getline(ss, line)) {
+                    while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
+                    size_t eq = line.find('=');
+                    if (eq == std::string::npos) continue;
+                    std::string k = line.substr(0, eq);
+                    std::string v = line.substr(eq + 1);
 
-                if (k == "width") next_cfg.width = std::max(640, std::atoi(v.c_str()));
-                else if (k == "height") next_cfg.height = std::max(480, std::atoi(v.c_str()));
-                else if (k == "background") next_cfg.background = url_decode(v);
-                else if (k == "item") {
-                    std::vector<std::string> pts;
-                    size_t start = 0;
-                    while (true) {
-                        size_t pos = v.find('|', start);
-                        if (pos == std::string::npos) {
-                            pts.push_back(v.substr(start));
-                            break;
+                    if (k == "width") next_cfg.width = std::max(640, std::atoi(v.c_str()));
+                    else if (k == "height") next_cfg.height = std::max(480, std::atoi(v.c_str()));
+                    else if (k == "background") next_cfg.background = url_decode(v);
+                    else if (k == "item") {
+                        std::vector<std::string> pts;
+                        size_t start = 0;
+                        while (true) {
+                            size_t pos = v.find('|', start);
+                            if (pos == std::string::npos) {
+                                pts.push_back(v.substr(start));
+                                break;
+                            }
+                            pts.push_back(v.substr(start, pos - start));
+                            start = pos + 1;
                         }
-                        pts.push_back(v.substr(start, pos - start));
-                        start = pos + 1;
-                    }
-                    if (pts.size() >= 6) {
-                        item_spec it;
-                        it.type = pts[0];
-                        it.x = std::atoi(pts[1].c_str());
-                        it.y = std::atoi(pts[2].c_str());
-                        it.w = std::max(80, std::atoi(pts[3].c_str()));
-                        it.h = std::max(60, std::atoi(pts[4].c_str()));
-                        it.target = url_decode(pts[5]);
-                        if (pts.size() >= 7 && !pts[6].empty()) it.schedule_mode = pts[6];
-                        if (pts.size() >= 8) it.start_dt = url_decode(pts[7]);
-                        if (pts.size() >= 9) it.end_dt = url_decode(pts[8]);
-                        next_cfg.items.push_back(it);
+                        if (pts.size() >= 6) {
+                            item_spec it;
+                            it.type = pts[0];
+                            it.x = std::atoi(pts[1].c_str());
+                            it.y = std::atoi(pts[2].c_str());
+                            it.w = std::max(80, std::atoi(pts[3].c_str()));
+                            it.h = std::max(60, std::atoi(pts[4].c_str()));
+                            it.target = url_decode(pts[5]);
+                            if (pts.size() >= 7 && !pts[6].empty()) it.schedule_mode = pts[6];
+                            if (pts.size() >= 8) it.start_dt = url_decode(pts[7]);
+                            if (pts.size() >= 9) it.end_dt = url_decode(pts[8]);
+                            if (pts.size() >= 10) it.refresh_min = std::max(0, std::atoi(pts[9].c_str()));
+                            next_cfg.items.push_back(it);
+                        }
                     }
                 }
-            }
 
-            {
-                std::lock_guard<std::mutex> lock(state_mtx);
-                global_cfg = next_cfg;
-                save_config(base_dir, global_cfg);
-                reload_requested = true;
-            }
+                {
+                    std::lock_guard<std::mutex> lock(state_mtx);
+                    global_cfg = next_cfg;
+                    save_config(base_dir, global_cfg);
+                    reload_requested = true;
+                }
 
-            ctype = "application/json";
-            body = "{\"ok\":true}";
+                ctype = "application/json";
+                body = "{\"ok\":true}";
+            }
         } else if (req.rfind("POST /api/reboot", 0) == 0) {
-            ctype = "application/json";
-            body = "{\"ok\":true}";
-            std::thread([]() {
-                std::this_thread::sleep_for(std::chrono::milliseconds(500));
+            if (!is_request_authed(hdrs)) {
+                status = "401 Unauthorized";
+                ctype = "application/json; charset=utf-8";
+                body = "{\"error\":\"unauthorized\"}";
+            } else {
+                ctype = "application/json";
+                body = "{\"ok\":true}";
+                std::thread([]() {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(500));
 #ifdef _WIN32
-                std::system("shutdown /r /t 0 /f");
+                    std::system("shutdown /r /t 0 /f");
 #else
-                std::system("systemctl reboot || reboot");
+                    std::system("systemctl reboot || reboot");
 #endif
-            }).detach();
+                }).detach();
+            }
         } else {
             body = get_admin_html();
         }
@@ -1058,6 +1219,7 @@ http_server_loop(int port, std::string base_dir)
         std::ostringstream resp;
         resp << "HTTP/1.1 " << status << "\r\n"
              << "Content-Type: " << ctype << "\r\n"
+             << extra_headers
              << "Content-Length: " << body.size() << "\r\n"
              << "Connection: close\r\n\r\n";
 
@@ -1150,7 +1312,6 @@ public:
     {
         cmd->AppendSwitchWithValue("renderer-process-limit", "4");
         cmd->AppendSwitch("process-per-site");
-        cmd->AppendSwitchWithValue("js-flags", "--lite-mode");
         cmd->AppendSwitch("allow-file-access-from-files");
         cmd->AppendSwitch("disable-gpu");
         cmd->AppendSwitch("disable-gpu-compositing");
@@ -1170,6 +1331,7 @@ public:
     int m_x = 0, m_y = 0;
     int m_w = 400, m_h = 300;
     bool m_visible = true;
+    std::chrono::steady_clock::time_point m_last_refresh;
 
     GLuint m_tex = 0;
     int m_tex_w = 400, m_tex_h = 300;
@@ -1186,14 +1348,11 @@ public:
     CefRefPtr<CefBrowser> m_browser;
 
     panel_item(const item_spec& spec, int px, int py, int pw, int ph, const std::string& img_path = "")
-        : m_spec(spec), m_x(px), m_y(py), m_w(pw), m_h(ph), m_tex_w(pw), m_tex_h(ph)
+        : m_spec(spec), m_x(px), m_y(py), m_w(pw), m_h(ph),
+          m_last_refresh(std::chrono::steady_clock::now()), m_tex_w(pw), m_tex_h(ph)
     {
         if (m_spec.type == "image") {
-            std::string low = img_path;
-            std::transform(low.begin(), low.end(), low.begin(),
-                           [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-
-            if (low.ends_with(".gif")) {
+            if (ends_with_icase(img_path, ".gif")) {
                 std::ifstream in(img_path, std::ios::binary);
                 if (in.is_open()) {
                     std::vector<unsigned char> raw((std::istreambuf_iterator<char>(in)), {});
@@ -1289,7 +1448,9 @@ public:
     bool OnBeforePopup(
         CefRefPtr<CefBrowser> browser,
         CefRefPtr<CefFrame> frame,
+#if CEF_VERSION_MAJOR >= 131
         int popup_id,
+#endif
         const CefString& target_url,
         const CefString& target_frame_name,
         CefLifeSpanHandler::WindowOpenDisposition target_disposition,
@@ -1464,7 +1625,7 @@ main(int argc, char* argv[])
         return nullptr;
     };
 
-    auto last_sched_check = std::chrono::steady_clock::now();
+    auto last_periodic_check = std::chrono::steady_clock::now();
     bool running = true;
 
     while (running) {
@@ -1485,11 +1646,18 @@ main(int argc, char* argv[])
         }
 
         auto now_tp = std::chrono::steady_clock::now();
-        if (std::chrono::duration_cast<std::chrono::seconds>(now_tp - last_sched_check).count() >= 1) {
-            last_sched_check = now_tp;
+        if (std::chrono::duration_cast<std::chrono::seconds>(now_tp - last_periodic_check).count() >= 1) {
+            last_periodic_check = now_tp;
             std::string now_iso = current_local_iso_minute();
             for (auto& p : panels) {
                 p->m_visible = is_item_active(p->m_spec, now_iso);
+                if (p->m_browser && p->m_spec.refresh_min > 0) {
+                    auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(now_tp - p->m_last_refresh).count();
+                    if (elapsed >= static_cast<long long>(p->m_spec.refresh_min) * 60) {
+                        p->m_last_refresh = now_tp;
+                        p->m_browser->ReloadIgnoreCache();
+                    }
+                }
             }
         }
 
