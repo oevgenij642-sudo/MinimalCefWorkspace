@@ -87,6 +87,8 @@ app_settings global_cfg;
 bool reload_requested = false;
 bool prune_expired_requested = false;
 std::atomic<bool> server_running{true};
+std::atomic<bool> g_quit_requested{false};
+std::atomic<sock_t> g_srv_sock{INVALID_SOCK};
 
 std::mutex auth_mtx;
 std::set<std::string> active_sessions;
@@ -1860,6 +1862,7 @@ http_server_loop(int port, std::string base_dir)
         return;
     }
     listen(srv, 16);
+    g_srv_sock.store(srv);
 
     while (server_running) {
         sock_t cli = accept(srv, nullptr, nullptr);
@@ -2125,7 +2128,8 @@ http_server_loop(int port, std::string base_dir)
         CLOSE_SOCK(cli);
     }
 
-    CLOSE_SOCK(srv);
+    sock_t old_srv = g_srv_sock.exchange(INVALID_SOCK);
+    if (old_srv != INVALID_SOCK) CLOSE_SOCK(old_srv);
 }
 
 GLuint
@@ -2403,6 +2407,17 @@ public:
     IMPLEMENT_REFCOUNTING(panel_item);
 };
 
+#ifdef _WIN32
+static BOOL WINAPI win_ctrl_handler(DWORD type)
+{
+    if (type == CTRL_C_EVENT || type == CTRL_CLOSE_EVENT || type == CTRL_BREAK_EVENT) {
+        g_quit_requested = true;
+        return TRUE;
+    }
+    return FALSE;
+}
+#endif
+
 int
 main(int argc, char* argv[])
 {
@@ -2419,7 +2434,11 @@ main(int argc, char* argv[])
     CefSettings settings;
     settings.windowless_rendering_enabled = true;
     settings.no_sandbox = true;
+    settings.log_severity = LOGSEVERITY_WARNING;
     if (!CefInitialize(main_args, settings, app, nullptr)) return -1;
+#ifdef _WIN32
+    SetConsoleCtrlHandler(win_ctrl_handler, TRUE);
+#endif
 
     SDL_Init(SDL_INIT_VIDEO);
 
@@ -2444,10 +2463,16 @@ main(int argc, char* argv[])
 
     int port = global_cfg.port;
 
+    SDL_DisplayMode dm{};
+    int init_w = 1280, init_h = 720;
+    if (SDL_GetDesktopDisplayMode(0, &dm) == 0 && dm.w > 0 && dm.h > 0) {
+        init_w = dm.w;
+        init_h = dm.h;
+    }
     SDL_Window* window = SDL_CreateWindow(
         "Workspace",
         SDL_WINDOWPOS_UNDEFINED, SDL_WINDOWPOS_UNDEFINED,
-        0, 0,
+        init_w, init_h,
         SDL_WINDOW_OPENGL | SDL_WINDOW_SHOWN | SDL_WINDOW_FULLSCREEN_DESKTOP | SDL_WINDOW_BORDERLESS | SDL_WINDOW_ALLOW_HIGHDPI
     );
 
@@ -2532,7 +2557,7 @@ main(int argc, char* argv[])
     auto last_periodic_check = std::chrono::steady_clock::now();
     bool running = true;
 
-    while (running) {
+    while (running && !g_quit_requested) {
         auto now_tp = std::chrono::steady_clock::now();
         if (std::chrono::duration_cast<std::chrono::seconds>(now_tp - last_periodic_check).count() >= 1) {
             last_periodic_check = now_tp;
@@ -2678,14 +2703,27 @@ main(int argc, char* argv[])
     }
 
     server_running = false;
-    if (bg_tex) glDeleteTextures(1, &bg_tex);
+    sock_t srv_to_close = g_srv_sock.exchange(INVALID_SOCK);
+    if (srv_to_close != INVALID_SOCK) CLOSE_SOCK(srv_to_close);
+
     for (auto& p : panels) {
         if (p->m_browser) p->m_browser->GetHost()->CloseBrowser(true);
     }
+    auto close_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (std::chrono::steady_clock::now() < close_deadline) {
+        bool any_open = false;
+        for (auto& p : panels) {
+            if (p->m_browser) { any_open = true; break; }
+        }
+        if (!any_open) break;
+        CefDoMessageLoopWork();
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    if (bg_tex) glDeleteTextures(1, &bg_tex);
     panels.clear();
-    CefShutdown();
     SDL_GL_DeleteContext(gl_ctx);
     SDL_DestroyWindow(window);
     SDL_Quit();
+    CefShutdown();
     return 0;
 }
