@@ -1,3 +1,6 @@
+cd ~/MinimalCefWorkspace
+mkdir -p .github/workflows
+cat << 'EOF' > .github/workflows/build_windows.yml
 name: Build Universal Windows EXE (Win7 - Win11)
 
 on:
@@ -16,12 +19,14 @@ jobs:
       - name: Download CEF 109 (Win7-Win11) and SDL2
         shell: pwsh
         run: |
-          $ProgressPreference = 'SilentlyContinue'$data = Invoke-RestMethod -Uri 'https://cef-builds.spotifycdn.com/index.json'
-          $ver =$data.windows64.versions | Where-Object { $_.cef_version -like '109.*' } \vert{} Select-Object -First 1$file = if ($ver) {$ver.files | Where-Object { $_.type -eq 'minimal' } \vert{} Select-Object -First 1 } else {$null }
+          $ProgressPreference = 'SilentlyContinue'
+          $data = Invoke-RestMethod -Uri 'https://cef-builds.spotifycdn.com/index.json'
+          $ver = $data.windows64.versions | Where-Object { $_.cef_version -like '109.*' } | Select-Object -First 1
+          $file = if ($ver) { $ver.files | Where-Object { $_.type -eq 'minimal' } | Select-Object -First 1 } else { $null }
 
           if ($file) {
-            $encoded =$file.name -replace '\+', '%2B'
-            $url = 'https://cef-builds.spotifycdn.com/' +$encoded
+            $encoded = $file.name -replace '\+', '%2B'
+            $url = 'https://cef-builds.spotifycdn.com/' + $encoded
           } else {
             $url = 'https://cef-builds.spotifycdn.com/cef_binary_109.1.18%2Bgf1c41e4%2Bchromium-109.0.5414.120_windows64_minimal.tar.bz2'
           }
@@ -46,9 +51,7 @@ jobs:
       - name: Bundle VS 2022 VC++ Runtime DLLs for Windows 7
         shell: pwsh
         run: |
-          $crt = Get-ChildItem -Path "C:\Program Files\Microsoft Visual Studio\2022" -Filter "vcruntime140.dll" -Recurse -ErrorAction SilentlyContinue |
-                 Where-Object { $_.FullName -match "x64.*CRT" } |
-                 Select-Object -First 1
+          $crt = Get-ChildItem -Path "C:\Program Files\Microsoft Visual Studio\2022" -Filter "vcruntime140.dll" -Recurse -ErrorAction SilentlyContinue | Where-Object { $_.FullName -match "x64.*CRT" } | Select-Object -First 1
           if ($crt) {
             Write-Host "Bundling CRT from: $($crt.DirectoryName)"
             Copy-Item -Path (Join-Path $crt.DirectoryName "*.dll") -Destination "build_win\Release\" -Force
@@ -57,12 +60,11 @@ jobs:
       - name: Verify no Win8+ CreateFile2 imports
         shell: pwsh
         run: |
-          $dumpbin = Get-ChildItem -Path "C:\Program Files\Microsoft Visual Studio\2022" -Filter "dumpbin.exe" -Recurse -ErrorAction SilentlyContinue |
-                     Where-Object { $_.FullName -match "Hostx64\\x64" } |
-                     Select-Object -First 1
+          $dumpbin = Get-ChildItem -Path "C:\Program Files\Microsoft Visual Studio\2022" -Filter "dumpbin.exe" -Recurse -ErrorAction SilentlyContinue | Where-Object { $_.FullName -match "Hostx64\\x64" } | Select-Object -First 1
           if ($dumpbin) {
             foreach ($bin in @("build_win\Release\MinimalCefWorkspace.exe", "build_win\Release\msvcp140.dll")) {
-              if (Test-Path $bin) {$bad = & $dumpbin.FullName /IMPORTS$bin | Select-String "CreateFile2"
+              if (Test-Path $bin) {
+                $bad = & $dumpbin.FullName /IMPORTS $bin | Select-String "CreateFile2"
                 if ($bad) {
                   Write-Error "Found Win8+ CreateFile2 import in $bin!"
                   exit 1
@@ -77,3 +79,4 @@ jobs:
         with:
           name: MinimalCefWorkspace-Win7-Win11
           path: build_win/Release/
+EOF
