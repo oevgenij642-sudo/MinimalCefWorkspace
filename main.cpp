@@ -85,6 +85,7 @@ struct app_settings {
 std::mutex state_mtx;
 app_settings global_cfg;
 bool reload_requested = false;
+bool prune_expired_requested = false;
 std::atomic<bool> server_running{true};
 
 std::mutex auth_mtx;
@@ -378,7 +379,7 @@ sweep_expired_locked(const std::string& base_dir)
     }
     if (changed) {
         save_config(base_dir, global_cfg);
-        reload_requested = true;
+        prune_expired_requested = true;
     }
     return changed;
 }
@@ -1821,8 +1822,9 @@ get_admin_html()
     if (expired_any) {
       render_stage();
       if (lib_open) render_library();
+      show_status('Скрыто по таймеру');
     }
-  }, 10000);
+  }, 1000);
 
   check_auth();
   load_state();
@@ -2437,6 +2439,7 @@ main(int argc, char* argv[])
         global_cfg = load_config(base_dir);
         sweep_expired_locked(base_dir);
         reload_requested = false;
+        prune_expired_requested = false;
     }
 
     int port = global_cfg.port;
@@ -2552,17 +2555,32 @@ main(int argc, char* argv[])
 
         {
             bool need_reload = false;
+            bool need_prune = false;
             app_settings cfg_copy;
             {
                 std::lock_guard<std::mutex> lock(state_mtx);
                 if (reload_requested) {
                     reload_requested = false;
+                    prune_expired_requested = false;
                     need_reload = true;
                     cfg_copy = global_cfg;
+                } else if (prune_expired_requested) {
+                    prune_expired_requested = false;
+                    need_prune = true;
                 }
             }
             if (need_reload) {
                 rebuild_panels(cfg_copy);
+            } else if (need_prune) {
+                std::string now_iso = current_local_iso_minute();
+                for (auto it = panels.begin(); it != panels.end(); ) {
+                    if (is_item_expired((*it)->m_spec, now_iso)) {
+                        if ((*it)->m_browser) (*it)->m_browser->GetHost()->CloseBrowser(true);
+                        it = panels.erase(it);
+                    } else {
+                        ++it;
+                    }
+                }
             }
         }
 
