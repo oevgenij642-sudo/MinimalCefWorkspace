@@ -85,10 +85,7 @@ struct app_settings {
 std::mutex state_mtx;
 app_settings global_cfg;
 bool reload_requested = false;
-bool prune_expired_requested = false;
 std::atomic<bool> server_running{true};
-std::atomic<bool> g_quit_requested{false};
-std::atomic<sock_t> g_srv_sock{INVALID_SOCK};
 
 std::mutex auth_mtx;
 std::set<std::string> active_sessions;
@@ -381,7 +378,7 @@ sweep_expired_locked(const std::string& base_dir)
     }
     if (changed) {
         save_config(base_dir, global_cfg);
-        prune_expired_requested = true;
+        reload_requested = true;
     }
     return changed;
 }
@@ -636,8 +633,7 @@ get_admin_html()
     flex: 1; overflow-y: auto; padding-right: 2px;
   }
   .lib-row {
-)html";
-    html += R"html(    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
     background: #14171c; border: 1px solid #323842; border-radius: 4px; padding: 7px 8px;
   }
   .lib-row.draggable { cursor: grab; }
@@ -719,8 +715,7 @@ get_admin_html()
   .cal-grid { display: grid; grid-template-columns: repeat(7, 1fr); gap: 3px; text-align: center; }
   .cal-dow { font-size: 11px; color: #8d97a6; padding: 4px 0; }
   .cal-day {
-)html";
-    html += R"html(    padding: 6px 0; border-radius: 3px; cursor: pointer; font-size: 12px;
+    padding: 6px 0; border-radius: 3px; cursor: pointer; font-size: 12px;
     background: #252a33; border: 1px solid transparent; color: #e4e4e4;
   }
   .cal-day:hover { background: #363e4b; border-color: #5a6678; }
@@ -881,8 +876,7 @@ get_admin_html()
         <button onclick="close_modal()">✕</button>
       </div>
       <form onsubmit="event.preventDefault();submit_login();" style="display:flex;flex-direction:column;gap:10px;">
-)html";
-    html += R"html(        <div class="row"><label>Логин:</label><input type="text" id="l-user" value="admin" autocomplete="username"></div>
+        <div class="row"><label>Логин:</label><input type="text" id="l-user" value="admin" autocomplete="username"></div>
         <div class="row"><label>Пароль:</label><input type="password" id="l-pass" autocomplete="current-password"></div>
         <div class="err" id="l-err"></div>
         <div class="modal-foot">
@@ -1003,8 +997,7 @@ get_admin_html()
   };
 
   function add_item(type) {
-)html";
-    html += R"html(    const def = type === 'url' ? 'https://example.com' : (type === 'file' ? 'demo_local.html' : 'background.png');
+    const def = type === 'url' ? 'https://example.com' : (type === 'file' ? 'demo_local.html' : 'background.png');
     const max_z = state.items.reduce((m, x) => Math.max(m, x.z || 0), 0);
     state.items.push({
       type, x: 60, y: 60, w: 420, h: 300, target: def,
@@ -1176,8 +1169,7 @@ get_admin_html()
   }
 
   function start_lib_drag(e, mode, payload) {
-)html";
-    html += R"html(    if (!edit_mode || e.button !== 0) return;
+    if (!edit_mode || e.button !== 0) return;
     if (e.target.closest('button')) return;
     e.preventDefault();
 
@@ -1273,8 +1265,7 @@ get_admin_html()
       const rows = server_files.length === 0
         ? '<div class="empty-note">Загрузите HTML или изображения выше, затем перетащите их на экран.</div>'
         : server_files.map((f, fidx) => {
-)html";
-    html += R"html(            const on_screen = state.items.some(x => !x.hidden && x.target === f.path);
+            const on_screen = state.items.some(x => !x.hidden && x.target === f.path);
             const in_hidden = state.items.some(x => x.hidden && x.target === f.path);
             const st_badge = on_screen
               ? '<span class="badge ok">На экране</span>'
@@ -1339,8 +1330,7 @@ get_admin_html()
                 </div>
               </div>
             `;
-)html";
-    html += R"html(          }).join('');
+          }).join('');
 
       body_html = `
         <div class="lib-hint">Перетащите скрытый элемент мышкой обратно на экран:</div>
@@ -1490,8 +1480,7 @@ get_admin_html()
     box.innerHTML = `
       <div class="cal-top">
         <button type="button" onclick="cal_shift_month(-1)">‹</button>
-)html";
-    html += R"html(        <span>${MONTHS_RU[cal_state.month]} ${cal_state.year}</span>
+        <span>${MONTHS_RU[cal_state.month]} ${cal_state.year}</span>
         <button type="button" onclick="cal_shift_month(1)">›</button>
       </div>
       <div class="cal-grid">${cells}</div>
@@ -1587,8 +1576,7 @@ get_admin_html()
         <label>Обновлять (мин):</label>
         <input type="number" min="0" id="m-refresh" title="0 — выключено">
       </div>
-)html";
-    html += R"html(      <div class="row"><label>Показ:</label>
+      <div class="row"><label>Показ:</label>
         <select id="m-sched">
           <option value="always">Всегда</option>
           <option value="range">По расписанию</option>
@@ -1664,8 +1652,7 @@ get_admin_html()
       files.filter(f => (it.type === 'image' ? f.kind === 'image' : f.kind === 'file')).forEach(f => {
         const opt = document.createElement('option');
         opt.value = f.path;
-)html";
-    html += R"html(        const dims = (f.kind === 'image' && f.w > 0 && f.h > 0) ? `, ${f.w}×${f.h}` : '';
+        const dims = (f.kind === 'image' && f.w > 0 && f.h > 0) ? `, ${f.w}×${f.h}` : '';
         opt.textContent = `${f.name} (${fmt_size(f.size)}${dims})`;
         if (it.target === f.path) opt.selected = true;
         pick.appendChild(opt);
@@ -1752,8 +1739,7 @@ get_admin_html()
       const ifr = document.querySelector('#blk-' + i + ' iframe');
       if (!ifr) return;
       try {
-)html";
-    html += R"html(        const href = ifr.contentWindow.location.href;
+        const href = ifr.contentWindow.location.href;
         if (href && href !== 'about:blank') {
           if (it.type === 'file' && href.includes('/media/')) {
             it.target = decodeURIComponent(href.split('/media/')[1]);
@@ -1824,9 +1810,8 @@ get_admin_html()
     if (expired_any) {
       render_stage();
       if (lib_open) render_library();
-      show_status('Скрыто по таймеру');
     }
-  }, 1000);
+  }, 10000);
 
   check_auth();
   load_state();
@@ -1862,7 +1847,6 @@ http_server_loop(int port, std::string base_dir)
         return;
     }
     listen(srv, 16);
-    g_srv_sock.store(srv);
 
     while (server_running) {
         sock_t cli = accept(srv, nullptr, nullptr);
@@ -2128,8 +2112,7 @@ http_server_loop(int port, std::string base_dir)
         CLOSE_SOCK(cli);
     }
 
-    sock_t old_srv = g_srv_sock.exchange(INVALID_SOCK);
-    if (old_srv != INVALID_SOCK) CLOSE_SOCK(old_srv);
+    CLOSE_SOCK(srv);
 }
 
 GLuint
@@ -2407,17 +2390,6 @@ public:
     IMPLEMENT_REFCOUNTING(panel_item);
 };
 
-#ifdef _WIN32
-static BOOL WINAPI win_ctrl_handler(DWORD type)
-{
-    if (type == CTRL_C_EVENT || type == CTRL_CLOSE_EVENT || type == CTRL_BREAK_EVENT) {
-        g_quit_requested = true;
-        return TRUE;
-    }
-    return FALSE;
-}
-#endif
-
 int
 main(int argc, char* argv[])
 {
@@ -2434,11 +2406,7 @@ main(int argc, char* argv[])
     CefSettings settings;
     settings.windowless_rendering_enabled = true;
     settings.no_sandbox = true;
-    settings.log_severity = LOGSEVERITY_WARNING;
     if (!CefInitialize(main_args, settings, app, nullptr)) return -1;
-#ifdef _WIN32
-    SetConsoleCtrlHandler(win_ctrl_handler, TRUE);
-#endif
 
     SDL_Init(SDL_INIT_VIDEO);
 
@@ -2458,21 +2426,14 @@ main(int argc, char* argv[])
         global_cfg = load_config(base_dir);
         sweep_expired_locked(base_dir);
         reload_requested = false;
-        prune_expired_requested = false;
     }
 
     int port = global_cfg.port;
 
-    SDL_DisplayMode dm{};
-    int init_w = 1280, init_h = 720;
-    if (SDL_GetDesktopDisplayMode(0, &dm) == 0 && dm.w > 0 && dm.h > 0) {
-        init_w = dm.w;
-        init_h = dm.h;
-    }
     SDL_Window* window = SDL_CreateWindow(
         "Workspace",
         SDL_WINDOWPOS_UNDEFINED, SDL_WINDOWPOS_UNDEFINED,
-        init_w, init_h,
+        0, 0,
         SDL_WINDOW_OPENGL | SDL_WINDOW_SHOWN | SDL_WINDOW_FULLSCREEN_DESKTOP | SDL_WINDOW_BORDERLESS | SDL_WINDOW_ALLOW_HIGHDPI
     );
 
@@ -2557,7 +2518,7 @@ main(int argc, char* argv[])
     auto last_periodic_check = std::chrono::steady_clock::now();
     bool running = true;
 
-    while (running && !g_quit_requested) {
+    while (running) {
         auto now_tp = std::chrono::steady_clock::now();
         if (std::chrono::duration_cast<std::chrono::seconds>(now_tp - last_periodic_check).count() >= 1) {
             last_periodic_check = now_tp;
@@ -2580,32 +2541,17 @@ main(int argc, char* argv[])
 
         {
             bool need_reload = false;
-            bool need_prune = false;
             app_settings cfg_copy;
             {
                 std::lock_guard<std::mutex> lock(state_mtx);
                 if (reload_requested) {
                     reload_requested = false;
-                    prune_expired_requested = false;
                     need_reload = true;
                     cfg_copy = global_cfg;
-                } else if (prune_expired_requested) {
-                    prune_expired_requested = false;
-                    need_prune = true;
                 }
             }
             if (need_reload) {
                 rebuild_panels(cfg_copy);
-            } else if (need_prune) {
-                std::string now_iso = current_local_iso_minute();
-                for (auto it = panels.begin(); it != panels.end(); ) {
-                    if (is_item_expired((*it)->m_spec, now_iso)) {
-                        if ((*it)->m_browser) (*it)->m_browser->GetHost()->CloseBrowser(true);
-                        it = panels.erase(it);
-                    } else {
-                        ++it;
-                    }
-                }
             }
         }
 
@@ -2703,27 +2649,14 @@ main(int argc, char* argv[])
     }
 
     server_running = false;
-    sock_t srv_to_close = g_srv_sock.exchange(INVALID_SOCK);
-    if (srv_to_close != INVALID_SOCK) CLOSE_SOCK(srv_to_close);
-
+    if (bg_tex) glDeleteTextures(1, &bg_tex);
     for (auto& p : panels) {
         if (p->m_browser) p->m_browser->GetHost()->CloseBrowser(true);
     }
-    auto close_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
-    while (std::chrono::steady_clock::now() < close_deadline) {
-        bool any_open = false;
-        for (auto& p : panels) {
-            if (p->m_browser) { any_open = true; break; }
-        }
-        if (!any_open) break;
-        CefDoMessageLoopWork();
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    }
-    if (bg_tex) glDeleteTextures(1, &bg_tex);
     panels.clear();
+    CefShutdown();
     SDL_GL_DeleteContext(gl_ctx);
     SDL_DestroyWindow(window);
     SDL_Quit();
-    CefShutdown();
     return 0;
 }
