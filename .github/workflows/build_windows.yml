@@ -67,30 +67,34 @@ jobs:
       - name: Build Release EXE
         run: cmake --build build_win --config Release --parallel
 
-      - name: Bundle VS 2022 VC++ Runtime DLLs for Windows 7
+      - name: Bundle VS 2022 Desktop VC++ Runtime DLLs for Windows 7
         shell: pwsh
         run: |
-          $crt = Get-ChildItem -Path "C:\Program Files\Microsoft Visual Studio\2022" -Filter "vcruntime140.dll" -Recurse -ErrorAction SilentlyContinue | Where-Object { $_.FullName -match "x64.*CRT" } | Select-Object -First 1
-          if ($crt) {
-            Write-Host "Bundling CRT from: $($crt.DirectoryName)"
-            Copy-Item -Path (Join-Path $crt.DirectoryName "*.dll") -Destination "build_win\Release\" -Force
+          $crt = Get-ChildItem -Path "C:\Program Files\Microsoft Visual Studio\2022" -Filter "vcruntime140.dll" -Recurse -ErrorAction SilentlyContinue | Where-Object { $_.FullName -match "\\VC\\Redist\\MSVC\\[^\\]+\\x64\\Microsoft\.VC143\.CRT\\" } | Select-Object -First 1
+          if (-not $crt) {
+            Write-Error "Desktop Microsoft.VC143.CRT (non-onecore) not found!"
+            exit 1
+          }
+          Write-Host "Bundling Desktop CRT from: $($crt.DirectoryName)"
+          foreach ($pat in @("vcruntime140*.dll", "msvcp140*.dll", "concrt140.dll")) {
+            Copy-Item -Path (Join-Path $crt.DirectoryName $pat) -Destination "build_win\Release\" -Force -ErrorAction SilentlyContinue
           }
 
-      - name: Verify no Win8+ CreateFile2 imports
+      - name: Verify no Win8+ or OneCore imports
         shell: pwsh
         run: |
           $dumpbin = Get-ChildItem -Path "C:\Program Files\Microsoft Visual Studio\2022" -Filter "dumpbin.exe" -Recurse -ErrorAction SilentlyContinue | Where-Object { $_.FullName -match "Hostx64\\x64" } | Select-Object -First 1
           if ($dumpbin) {
-            foreach ($bin in @("build_win\Release\MinimalCefWorkspace.exe", "build_win\Release\msvcp140.dll")) {
+            foreach ($bin in @("build_win\Release\MinimalCefWorkspace.exe", "build_win\Release\vcruntime140.dll", "build_win\Release\vcruntime140_1.dll", "build_win\Release\msvcp140.dll")) {
               if (Test-Path $bin) {
-                $bad = & $dumpbin.FullName /IMPORTS $bin | Select-String "CreateFile2"
+                $bad = & $dumpbin.FullName /IMPORTS $bin | Select-String -Pattern "CreateFile2|api-ms-win-core-.*-l1-2-"
                 if ($bad) {
-                  Write-Error "Found Win8+ CreateFile2 import in $bin!"
+                  Write-Error "Found Win8+/OneCore import in $bin!"
                   exit 1
                 }
               }
             }
-            Write-Host "OK: No CreateFile2 imports found."
+            Write-Host "OK: No CreateFile2 or OneCore API-set imports found."
           }
 
       - name: Upload Portable ZIP
