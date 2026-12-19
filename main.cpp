@@ -9,6 +9,7 @@
 #include <atomic>
 #include <algorithm>
 #include <cctype>
+#include <cstdint>
 #include <cstring>
 #include <cstdio>
 #include <cstdlib>
@@ -68,6 +69,7 @@ struct item_spec {
     std::string end_dt;
     int refresh_min = 0;
     int z = 0;
+    bool hidden = false;
 };
 
 struct app_settings {
@@ -168,8 +170,15 @@ current_local_iso_minute()
 }
 
 bool
+is_item_expired(const item_spec& it, const std::string& now_iso)
+{
+    return it.schedule_mode == "range" && !it.end_dt.empty() && now_iso >= it.end_dt;
+}
+
+bool
 is_item_active(const item_spec& it, const std::string& now_iso)
 {
+    if (it.hidden) return false;
     if (it.schedule_mode != "range") return true;
     if (!it.start_dt.empty() && now_iso < it.start_dt) return false;
     if (!it.end_dt.empty() && now_iso >= it.end_dt) return false;
@@ -213,21 +222,64 @@ url_decode(const std::string& str)
 }
 
 std::string
-sanitize_filename(const std::string& raw)
+sanitize_filename(const std::string& base_dir, const std::string& raw)
 {
     std::string name = raw;
     size_t slash = name.find_last_of("/\\");
     if (slash != std::string::npos) name = name.substr(slash + 1);
-    std::string clean;
-    for (char c : name) {
-        if (std::isalnum(static_cast<unsigned char>(c)) || c == '.' || c == '_' || c == '-') {
-            clean += c;
-        } else {
-            clean += '_';
+
+    std::string ext;
+    std::string stem = name;
+    size_t dot = name.find_last_of('.');
+    if (dot != std::string::npos && dot > 0) {
+        stem = name.substr(0, dot);
+        for (char c : name.substr(dot)) {
+            if (std::isalnum(static_cast<unsigned char>(c)) || c == '.') {
+                ext += static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            }
         }
     }
-    if (clean.empty() || clean == "." || clean == "..") clean = "file.bin";
-    return clean;
+
+    std::string clean_stem;
+    bool has_alnum = false;
+    for (char c : stem) {
+        if (std::isalnum(static_cast<unsigned char>(c))) {
+            clean_stem += c;
+            has_alnum = true;
+        } else if (c == '_' || c == '-') {
+            clean_stem += c;
+        } else {
+            if (!clean_stem.empty() && clean_stem.back() != '_') clean_stem += '_';
+        }
+    }
+    while (!clean_stem.empty() && clean_stem.front() == '_') clean_stem.erase(clean_stem.begin());
+    while (!clean_stem.empty() && clean_stem.back() == '_') clean_stem.pop_back();
+
+    if (ext.empty()) ext = ".bin";
+
+    if (!has_alnum || clean_stem.empty()) {
+        std::time_t now = std::time(nullptr);
+        std::tm tm_buf{};
+#ifdef _WIN32
+        localtime_s(&tm_buf, &now);
+#else
+        localtime_r(&now, &tm_buf);
+#endif
+        char ts[32];
+        std::snprintf(ts, sizeof(ts), "file_%04d%02d%02d_%02d%02d%02d",
+                      tm_buf.tm_year + 1900, tm_buf.tm_mon + 1, tm_buf.tm_mday,
+                      tm_buf.tm_hour, tm_buf.tm_min, tm_buf.tm_sec);
+        clean_stem = ts;
+        std::error_code ec;
+        std::string cand = clean_stem + ext;
+        int idx = 1;
+        while (fs::exists(base_dir + "uploads/" + cand, ec) && idx < 1000) {
+            cand = clean_stem + "_" + std::to_string(idx++) + ext;
+        }
+        return cand;
+    }
+
+    return clean_stem + ext;
 }
 
 std::string
@@ -243,6 +295,21 @@ guess_mime(const std::string& path)
     if (ends_with_icase(path, ".css")) return "text/css; charset=utf-8";
     if (ends_with_icase(path, ".js")) return "application/javascript; charset=utf-8";
     return "application/octet-stream";
+}
+
+std::string
+guess_file_kind(const std::string& name)
+{
+    if (ends_with_icase(name, ".png") || ends_with_icase(name, ".jpg") ||
+        ends_with_icase(name, ".jpeg") || ends_with_icase(name, ".gif") ||
+        ends_with_icase(name, ".bmp") || ends_with_icase(name, ".webp") ||
+        ends_with_icase(name, ".svg")) {
+        return "image";
+    }
+    if (ends_with_icase(name, ".html") || ends_with_icase(name, ".htm")) {
+        return "file";
+    }
+    return "other";
 }
 
 std::string
@@ -293,9 +360,27 @@ save_config(const std::string& base_dir, const app_settings& cfg)
             << it.w << "|" << it.h << "|" << it.target << "|"
             << (it.schedule_mode.empty() ? "always" : it.schedule_mode) << "|"
             << it.start_dt << "|" << it.end_dt << "|" << it.refresh_min << "|"
-            << it.z << "\n";
+            << it.z << "|" << (it.hidden ? 1 : 0) << "\n";
     }
     out.flush();
+}
+
+bool
+sweep_expired_locked(const std::string& base_dir)
+{
+    std::string now_iso = current_local_iso_minute();
+    bool changed = false;
+    for (auto& it : global_cfg.items) {
+        if (!it.hidden && is_item_expired(it, now_iso)) {
+            it.hidden = true;
+            changed = true;
+        }
+    }
+    if (changed) {
+        save_config(base_dir, global_cfg);
+        reload_requested = true;
+    }
+    return changed;
 }
 
 app_settings
@@ -307,10 +392,10 @@ load_config(const std::string& base_dir)
 
     if (!in.is_open()) {
         cfg.items = {
-            {"url",   20,  20, 650, 390, "https://www.google.com",    "always", "", "", 0, 0},
-            {"file",  690, 20, 650, 390, "demo_local.html",           "always", "", "", 0, 1},
-            {"image", 20, 430, 650, 390, "background.png",            "always", "", "", 0, 2},
-            {"url",   690, 430, 650, 390, "https://www.wikipedia.org", "always", "", "", 0, 3}
+            {"url",   20,  20, 650, 390, "https://www.google.com",    "always", "", "", 0, 0, false},
+            {"file",  690, 20, 650, 390, "demo_local.html",           "always", "", "", 0, 1, false},
+            {"image", 20, 430, 650, 390, "background.png",            "always", "", "", 0, 2, false},
+            {"url",   690, 430, 650, 390, "https://www.wikipedia.org", "always", "", "", 0, 3, false}
         };
         save_config(base_dir, cfg);
         return cfg;
@@ -352,14 +437,15 @@ load_config(const std::string& base_dir)
                 it.type = parts[0];
                 it.x = std::atoi(parts[1].c_str());
                 it.y = std::atoi(parts[2].c_str());
-                it.w = std::max(80, std::atoi(parts[3].c_str()));
-                it.h = std::max(60, std::atoi(parts[4].c_str()));
+                it.w = std::max(16, std::atoi(parts[3].c_str()));
+                it.h = std::max(16, std::atoi(parts[4].c_str()));
                 it.target = parts[5];
                 if (parts.size() >= 7 && !parts[6].empty()) it.schedule_mode = parts[6];
                 if (parts.size() >= 8) it.start_dt = parts[7];
                 if (parts.size() >= 9) it.end_dt = parts[8];
                 if (parts.size() >= 10) it.refresh_min = std::max(0, std::atoi(parts[9].c_str()));
                 if (parts.size() >= 11) it.z = std::atoi(parts[10].c_str());
+                if (parts.size() >= 12) it.hidden = (std::atoi(parts[11].c_str()) != 0);
                 cfg.items.push_back(it);
             }
         }
@@ -388,7 +474,8 @@ serialize_state_json(const app_settings& cfg)
            << ",\"start_dt\":\"" << escape_json(it.start_dt) << "\""
            << ",\"end_dt\":\"" << escape_json(it.end_dt) << "\""
            << ",\"refresh_min\":" << it.refresh_min
-           << ",\"z\":" << it.z << "}";
+           << ",\"z\":" << it.z
+           << ",\"hidden\":" << (it.hidden ? "true" : "false") << "}";
         if (i + 1 < cfg.items.size()) ss << ",";
     }
     ss << "]}";
@@ -396,9 +483,64 @@ serialize_state_json(const app_settings& cfg)
 }
 
 std::string
+serialize_files_json(const std::string& base_dir)
+{
+    struct file_info {
+        std::string name;
+        std::string path;
+        std::string kind;
+        uintmax_t size;
+        int w;
+        int h;
+    };
+    std::vector<file_info> list;
+    std::error_code ec;
+    fs::path dir = fs::path(base_dir) / "uploads";
+    if (fs::exists(dir, ec) && fs::is_directory(dir, ec)) {
+        for (const auto& entry : fs::directory_iterator(dir, ec)) {
+            if (ec) break;
+            if (!entry.is_regular_file(ec)) continue;
+            std::string fname = entry.path().filename().string();
+            uintmax_t fsz = entry.file_size(ec);
+            if (ec) fsz = 0;
+            std::string kind = guess_file_kind(fname);
+            int iw = 0, ih = 0, ic = 0;
+            if (kind == "image") {
+                std::string full = entry.path().string();
+                if (!stbi_info(full.c_str(), &iw, &ih, &ic)) {
+                    iw = 0;
+                    ih = 0;
+                }
+            }
+            list.push_back({fname, "uploads/" + fname, kind, fsz, iw, ih});
+        }
+    }
+    std::sort(list.begin(), list.end(), [](const file_info& a, const file_info& b) {
+        return a.name < b.name;
+    });
+
+    std::ostringstream ss;
+    ss << "[";
+    for (size_t i = 0; i < list.size(); ++i) {
+        ss << "{\"name\":\"" << escape_json(list[i].name) << "\""
+           << ",\"path\":\"" << escape_json(list[i].path) << "\""
+           << ",\"kind\":\"" << list[i].kind << "\""
+           << ",\"size\":" << list[i].size
+           << ",\"w\":" << list[i].w
+           << ",\"h\":" << list[i].h << "}";
+        if (i + 1 < list.size()) ss << ",";
+    }
+    ss << "]";
+    return ss.str();
+}
+
+std::string
 get_admin_html()
 {
-    return R"html(
+    std::string html;
+    html.reserve(34000);
+
+    html += R"html(
 <!DOCTYPE html>
 <html lang="ru">
 <head>
@@ -419,8 +561,8 @@ get_admin_html()
   }
   .toolbar {
     position: fixed; top: 10px; right: 12px; z-index: 100;
-    display: flex; gap: 6px; align-items: center;
-    background: rgba(24, 27, 32, 0.88); border: 1px solid #444b57;
+    display: flex; gap: 6px; align-items: center; flex-wrap: wrap;
+    background: rgba(24, 27, 32, 0.90); border: 1px solid #444b57;
     padding: 6px 10px; border-radius: 6px; backdrop-filter: blur(6px);
     box-shadow: 0 4px 16px rgba(0,0,0,0.5);
   }
@@ -431,9 +573,13 @@ get_admin_html()
   button:hover { background: #454d59; }
   button.primary { background: #2d6da3; border-color: #4b8ec7; font-weight: bold; }
   button.primary:hover { background: #377db8; }
+  button.primary.dirty { background: #2c8a4b; border-color: #52c979; }
+  button.primary.dirty:hover { background: #34a158; }
   button.warn { background: #b87a14; border-color: #e09c2b; font-weight: bold; }
+  button.warn:hover { background: #cc8918; }
   button.danger { background: #8a2c2c; border-color: #b84242; }
   button.danger:hover { background: #a83535; }
+  button.sm { padding: 3px 7px; font-size: 11px; }
   .edit-only, .auth-only { display: none; }
   .authed .auth-only { display: inline-block; }
   .editing .edit-only { display: inline-block; }
@@ -460,13 +606,79 @@ get_admin_html()
   }
   .editing .blk .rsz { display: block; }
 
+  #lib-drawer {
+    display: none; position: fixed; top: 0; left: 0; bottom: 0; width: 340px; max-width: 90vw;
+    z-index: 150; background: rgba(22, 26, 32, 0.96); border-right: 1px solid #444b57;
+    box-shadow: 6px 0 24px rgba(0,0,0,0.65); backdrop-filter: blur(6px);
+    flex-direction: column; padding: 12px; gap: 10px; user-select: none;
+  }
+  #lib-drawer.open { display: flex; }
+  .drawer-hdr {
+    display: flex; justify-content: space-between; align-items: center;
+    border-bottom: 1px solid #353b45; padding-bottom: 8px; font-weight: bold;
+  }
+  .tabs { display: flex; gap: 6px; }
+  .tab-btn { flex: 1; background: #262b33; border-color: #444b57; text-align: center; }
+  .tab-btn.active { background: #2d6da3; border-color: #4b8ec7; font-weight: bold; }
+  .drop-zone {
+    border: 2px dashed #4f647d; border-radius: 5px; padding: 10px; text-align: center;
+    background: #14181f; color: #b8c6d8; font-size: 12px; cursor: pointer;
+  }
+  .drop-zone:hover, .drop-zone.over {
+    border-color: #f0b429; background: #1e2530; color: #fff;
+  }
+  .lib-hint { font-size: 11px; color: #8f99a8; }
+  .lib-list {
+    display: flex; flex-direction: column; gap: 7px;
+    flex: 1; overflow-y: auto; padding-right: 2px;
+  }
+  .lib-row {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    background: #14171c; border: 1px solid #323842; border-radius: 4px; padding: 7px 8px;
+  }
+  .lib-row.draggable { cursor: grab; }
+  .lib-row.draggable:hover { border-color: #5aa2e0; background: #1a2029; }
+  .lib-row.draggable:active { cursor: grabbing; }
+  .lib-info { display: flex; align-items: center; gap: 8px; min-width: 0; flex: 1; }
+  .lib-thumb {
+    width: 46px; height: 34px; object-fit: cover; border-radius: 2px;
+    border: 1px solid #3a414d; background: #0e1013; flex-shrink: 0;
+    display: flex; align-items: center; justify-content: center; font-size: 17px;
+    pointer-events: none;
+  }
+  .lib-meta { min-width: 0; flex: 1; }
+  .lib-title {
+    font-family: Consolas, monospace; font-size: 12px; color: #fff;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  .lib-sub { font-size: 11px; color: #9aa3b2; margin-top: 3px; display: flex; gap: 5px; flex-wrap: wrap; align-items: center; }
+  .badge {
+    display: inline-block; padding: 1px 5px; border-radius: 3px;
+    font-size: 10px; font-weight: bold; background: #2e3642; color: #d6deeb;
+  }
+  .badge.exp { background: #733128; color: #ffd4cc; }
+  .badge.hid { background: #5c4918; color: #ffe4a3; }
+  .badge.ok  { background: #1e5232; color: #baf2ce; }
+  .lib-acts { display: flex; gap: 4px; flex-shrink: 0; }
+  .empty-note { color: #8c95a3; text-align: center; padding: 24px 8px; font-size: 12px; }
+
+  #drag-ghost {
+    display: none; position: fixed; z-index: 400; pointer-events: none;
+    background: rgba(29, 36, 46, 0.94); border: 2px solid #f0b429; border-radius: 5px;
+    padding: 6px 10px; box-shadow: 0 8px 24px rgba(0,0,0,0.7);
+    color: #fff; font-size: 12px; align-items: center; gap: 8px; max-width: 260px;
+  }
+  #drag-ghost.active { display: flex; }
+  #drag-ghost img { width: 38px; height: 28px; object-fit: cover; border-radius: 2px; }
+
   .modal-bg {
     display: none; position: fixed; inset: 0; z-index: 200;
     background: rgba(0, 0, 0, 0.65); align-items: center; justify-content: center;
   }
   .modal-bg.open { display: flex; }
   .modal {
-    width: 410px; background: #1e2228; border: 1px solid #48505e;
+    width: 430px; max-width: 94vw; max-height: 88vh; overflow-y: auto;
+    background: #1e2228; border: 1px solid #48505e;
     border-radius: 6px; padding: 14px 16px; display: flex; flex-direction: column; gap: 10px;
     box-shadow: 0 8px 28px rgba(0,0,0,0.7);
   }
@@ -476,45 +688,101 @@ get_admin_html()
   }
   .row { display: flex; gap: 8px; align-items: center; }
   .row label { width: 112px; color: #bbb; font-size: 12px; flex-shrink: 0; }
-  input[type="text"], input[type="password"], input[type="number"], input[type="datetime-local"], select {
+  input[type="text"], input[type="password"], input[type="number"], select {
     flex: 1; padding: 5px 7px; background: #121418; color: #fff;
     border: 1px solid #4d5563; border-radius: 2px; font-family: Consolas, monospace; font-size: 12px;
     min-width: 0;
   }
   .num { width: 72px; flex: none !important; }
+  .dt-inp { cursor: pointer; }
   .modal-foot {
-    display: flex; justify-content: space-between; margin-top: 6px;
-    border-top: 1px solid #353b45; padding-top: 10px;
+    display: flex; justify-content: space-between; align-items: center; gap: 8px;
+    margin-top: 6px; border-top: 1px solid #353b45; padding-top: 10px;
   }
   .err { color: #ff6b6b; font-size: 12px; min-height: 16px; }
+
+  #cal-bg {
+    display: none; position: fixed; inset: 0; z-index: 300;
+    background: rgba(0, 0, 0, 0.55); align-items: center; justify-content: center;
+  }
+  #cal-bg.open { display: flex; }
+  .cal-box {
+    width: 300px; background: #1b1f25; border: 1px solid #556070;
+    border-radius: 6px; padding: 12px; box-shadow: 0 10px 30px rgba(0,0,0,0.8);
+    display: flex; flex-direction: column; gap: 10px;
+  }
+  .cal-top { display: flex; justify-content: space-between; align-items: center; font-weight: bold; }
+  .cal-grid { display: grid; grid-template-columns: repeat(7, 1fr); gap: 3px; text-align: center; }
+  .cal-dow { font-size: 11px; color: #8d97a6; padding: 4px 0; }
+  .cal-day {
+    padding: 6px 0; border-radius: 3px; cursor: pointer; font-size: 12px;
+    background: #252a33; border: 1px solid transparent; color: #e4e4e4;
+  }
+  .cal-day:hover { background: #363e4b; border-color: #5a6678; }
+  .cal-day.today { border-color: #f0b429; }
+  .cal-day.sel { background: #2d6da3; color: #fff; font-weight: bold; border-color: #63aef0; }
+  .cal-time { display: flex; gap: 6px; align-items: center; justify-content: center; }
+  .cal-time select { flex: none; width: 68px; text-align: center; }
+  .cal-foot { display: flex; justify-content: space-between; gap: 6px; padding-top: 6px; border-top: 1px solid #353b45; }
 </style>
 </head>
 <body>
   <div class="toolbar">
     <span id="status"></span>
     <button class="edit-only" onclick="add_item('url')">+ Ссылка</button>
-    <button class="edit-only" onclick="add_item('file')">+ HTML</button>
-    <button class="edit-only" onclick="add_item('image')">+ Картинка</button>
+    <button class="edit-only" onclick="trigger_upload()">Загрузить</button>
+    <button class="edit-only" onclick="toggle_library()">Библиотека<span id="lib-cnt"></span></button>
     <button class="edit-only" onclick="open_screen_modal()">Фон / Экран</button>
-    <button class="primary edit-only" onclick="apply_state()">Сохранить</button>
+    <button id="save-btn" class="primary edit-only" onclick="apply_state()">Сохранить</button>
     <button id="toggle-btn" class="warn" onclick="on_edit_click()">Редактировать</button>
     <button class="danger auth-only" onclick="reboot_pc()">Перезагрузить ПК</button>
     <button class="auth-only" onclick="do_logout()">Выйти</button>
   </div>
 
+  <input type="file" id="global-upload" multiple accept="image/*,.html,.htm" style="display:none">
+
+  <div id="lib-drawer"></div>
+  <div id="drag-ghost"></div>
   <div id="stage"></div>
 
   <div id="modal-bg" class="modal-bg" onclick="if(event.target===this) close_modal()">
     <div class="modal" id="modal-box"></div>
   </div>
 
+  <div id="cal-bg" onclick="if(event.target===this) close_calendar()">
+    <div class="cal-box" id="cal-box"></div>
+  </div>
+)html";
+
+    html += R"html(
 <script>
   let state = { width: 1360, height: 840, background: 'background.png', items: [] };
   let edit_mode = false;
   let is_authed = false;
+  let server_files = [];
+  let lib_open = false;
+  let lib_tab = 'files';
+  let has_unsaved = false;
+
+  const MONTHS_RU = [
+    'Январь','Февраль','Март','Апрель','Май','Июнь',
+    'Июль','Август','Сентябрь','Октябрь','Ноябрь','Декабрь'
+  ];
 
   function sx() { return window.innerWidth / state.width; }
   function sy() { return window.innerHeight / state.height; }
+
+  function set_dirty(flag) {
+    has_unsaved = !!flag;
+    const btn = document.getElementById('save-btn');
+    if (!btn) return;
+    btn.classList.toggle('dirty', has_unsaved);
+    btn.textContent = has_unsaved ? 'Сохранить *' : 'Сохранить';
+  }
+
+  function esc_html(s) {
+    return String(s || '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+  }
 
   function media_url(path) {
     if (!path) return '';
@@ -528,7 +796,25 @@ get_admin_html()
     return `${d.getFullYear()}-${p(d.getMonth()+1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}`;
   }
 
+  function fmt_dt_ru(iso) {
+    if (!iso || iso.length < 16) return '';
+    const m = iso.match(/^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})/);
+    if (!m) return iso;
+    return `${m[3]}.${m[2]}.${m[1]} ${m[4]}:${m[5]}`;
+  }
+
+  function fmt_size(bytes) {
+    if (bytes < 1024) return bytes + ' Б';
+    if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + ' КБ';
+    return (bytes / (1024 * 1024)).toFixed(2) + ' МБ';
+  }
+
+  function is_expired(it) {
+    return it.schedule_mode === 'range' && !!it.end_dt && now_iso_minute() >= it.end_dt;
+  }
+
   function is_active(it) {
+    if (it.hidden) return false;
     if (it.schedule_mode !== 'range') return true;
     const now = now_iso_minute();
     if (it.start_dt && now < it.start_dt) return false;
@@ -542,12 +828,19 @@ get_admin_html()
     setTimeout(() => { if (st.textContent === msg) st.textContent = ''; }, 2500);
   }
 
+  function update_lib_badge() {
+    const cnt = state.items.filter(x => x.hidden).length;
+    const el = document.getElementById('lib-cnt');
+    if (el) el.textContent = cnt > 0 ? ` (${cnt})` : '';
+  }
+
   function sync_auth_ui() {
     document.body.classList.toggle('authed', is_authed);
     if (!is_authed && edit_mode) {
       edit_mode = false;
       document.body.classList.remove('editing');
       document.getElementById('toggle-btn').textContent = 'Редактировать';
+      close_library();
       close_modal();
     }
   }
@@ -569,7 +862,10 @@ get_admin_html()
     edit_mode = !edit_mode;
     document.body.classList.toggle('editing', edit_mode);
     document.getElementById('toggle-btn').textContent = edit_mode ? 'Готово' : 'Редактировать';
-    if (!edit_mode) close_modal();
+    if (!edit_mode) {
+      close_library();
+      close_modal();
+    }
   }
 
   function open_login_modal() {
@@ -623,42 +919,140 @@ get_admin_html()
   async function load_state() {
     const r = await fetch('/api/state');
     state = await r.json();
+    set_dirty(false);
     render_stage();
   }
+
+  async function fetch_server_files() {
+    const r = await fetch('/api/files');
+    if (r.status === 401) { is_authed = false; sync_auth_ui(); return []; }
+    if (r.ok) {
+      server_files = await r.json();
+      return server_files;
+    }
+    return [];
+  }
+
+  function fit_natural_size(nw, nh) {
+    let w = Math.max(16, Math.round(nw || 420));
+    let h = Math.max(16, Math.round(nh || 300));
+    if (w > state.width || h > state.height) {
+      const k = Math.min(state.width / w, state.height / h);
+      w = Math.max(16, Math.round(w * k));
+      h = Math.max(16, Math.round(h * k));
+    }
+    return { w, h };
+  }
+
+  function get_image_dims(rel_path, known_w, known_h) {
+    return new Promise((resolve) => {
+      if (known_w > 0 && known_h > 0) {
+        resolve(fit_natural_size(known_w, known_h));
+        return;
+      }
+      const img = new Image();
+      img.onload = () => resolve(fit_natural_size(img.naturalWidth, img.naturalHeight));
+      img.onerror = () => resolve({ w: 420, h: 300 });
+      img.src = media_url(rel_path);
+    });
+  }
+
+  async function upload_single_file(file) {
+    const r = await fetch('/api/upload?name=' + encodeURIComponent(file.name), {
+      method: 'POST', body: file
+    });
+    if (r.status === 401) { is_authed = false; sync_auth_ui(); open_login_modal(); return null; }
+    if (r.ok) {
+      const data = await r.json();
+      return data.path;
+    }
+    return null;
+  }
+
+  async function upload_to_library(file_list) {
+    const arr = Array.from(file_list || []);
+    if (arr.length === 0) return;
+    show_status('Загрузка...');
+    let ok_cnt = 0;
+    for (const f of arr) {
+      const p = await upload_single_file(f);
+      if (p) ok_cnt++;
+    }
+    if (ok_cnt > 0) {
+      show_status(ok_cnt === 1 ? 'Файл загружен в Библиотеку' : `Загружено файлов: ${ok_cnt}`);
+      await open_library('files');
+    } else {
+      show_status('Ошибка загрузки');
+    }
+  }
+
+  function trigger_upload() {
+    const inp = document.getElementById('global-upload');
+    inp.value = '';
+    inp.click();
+  }
+
+  document.getElementById('global-upload').onchange = (e) => {
+    upload_to_library(e.target.files);
+  };
 
   function add_item(type) {
     const def = type === 'url' ? 'https://example.com' : (type === 'file' ? 'demo_local.html' : 'background.png');
     const max_z = state.items.reduce((m, x) => Math.max(m, x.z || 0), 0);
     state.items.push({
       type, x: 60, y: 60, w: 420, h: 300, target: def,
-      schedule_mode: 'always', start_dt: '', end_dt: '', refresh_min: 0, z: max_z + 1
+      schedule_mode: 'always', start_dt: '', end_dt: '',
+      refresh_min: 0, z: max_z + 1, hidden: false
     });
     render_stage();
+    set_dirty(true);
     open_item_modal(state.items.length - 1);
   }
 
-  function del_item(i) {
-    state.items.splice(i, 1);
+  async function delete_file_api(rel_path) {
+    if (!rel_path || !rel_path.startsWith('uploads/')) return;
+    const r = await fetch('/api/delete_file', {
+      method: 'POST',
+      body: 'path=' + encodeURIComponent(rel_path)
+    });
+    if (r.status === 401) { is_authed = false; sync_auth_ui(); open_login_modal(); }
+  }
+
+  function hide_item(i) {
+    const it = state.items[i];
+    if (!it) return;
+    it.hidden = true;
     close_modal();
     render_stage();
+    if (lib_open) render_library();
+    set_dirty(true);
+    show_status('Скрыто (нажмите «Сохранить»)');
   }
 
-  async function upload_file(file, on_done) {
-    if (!file) return;
-    show_status('Загрузка...');
-    const r = await fetch('/api/upload?name=' + encodeURIComponent(file.name), {
-      method: 'POST', body: file
-    });
-    if (r.status === 401) { is_authed = false; sync_auth_ui(); open_login_modal(); return; }
-    if (r.ok) {
-      const data = await r.json();
-      show_status('Загружено!');
-      on_done(data.path);
-    } else {
-      show_status('Ошибка загрузки');
+  function delete_hidden_item(i) {
+    if (!state.items[i]) return;
+    state.items.splice(i, 1);
+    render_stage();
+    if (lib_open) render_library();
+    set_dirty(true);
+    show_status('Удалено (нажмите «Сохранить»)');
+  }
+
+  async function delete_server_file_now(rel_path) {
+    await delete_file_api(rel_path);
+    const had_refs = state.items.some(x => x.target === rel_path);
+    if (had_refs) {
+      state.items = state.items.filter(x => x.target !== rel_path);
+      render_stage();
+      set_dirty(true);
     }
+    await fetch_server_files();
+    if (lib_open) render_library();
+    show_status(had_refs ? 'Файл удалён (нажмите «Сохранить»)' : 'Файл удалён');
   }
+)html";
 
+    html += R"html(
   function update_block_geom(i) {
     const el = document.getElementById('blk-' + i);
     const it = state.items[i];
@@ -675,8 +1069,10 @@ get_admin_html()
     const st = document.getElementById('stage');
     st.style.backgroundImage = state.background ? `url('${media_url(state.background)}')` : 'none';
     st.innerHTML = '';
+    update_lib_badge();
 
     state.items.forEach((it, i) => {
+      if (it.hidden) return;
       const el = document.createElement('div');
       el.id = 'blk-' + i;
       el.className = 'blk' + (is_active(it) ? '' : ' sched-off');
@@ -718,8 +1114,8 @@ get_admin_html()
           const dx = Math.round((me.clientX - startX) / sx());
           const dy = Math.round((me.clientY - startY) / sy());
           if (is_rsz) {
-            it.w = Math.max(80, Math.min(state.width - it.x, ow + dx));
-            it.h = Math.max(60, Math.min(state.height - it.y, oh + dy));
+            it.w = Math.max(16, Math.min(state.width - it.x, ow + dx));
+            it.h = Math.max(16, Math.min(state.height - it.y, oh + dy));
           } else {
             it.x = Math.max(0, Math.min(state.width - it.w, ox + dx));
             it.y = Math.max(0, Math.min(state.height - it.h, oy + dy));
@@ -730,6 +1126,7 @@ get_admin_html()
           document.body.classList.remove('dragging');
           window.onmousemove = null;
           window.onmouseup = null;
+          if (dragging) set_dirty(true);
         };
       };
 
@@ -750,7 +1147,227 @@ get_admin_html()
     });
   }
 
+  async function toggle_library() {
+    if (lib_open) {
+      close_library();
+    } else {
+      await open_library(lib_tab);
+    }
+  }
+
+  async function open_library(tab) {
+    if (tab) lib_tab = tab;
+    lib_open = true;
+    await fetch_server_files();
+    render_library();
+    document.getElementById('lib-drawer').classList.add('open');
+  }
+
+  function close_library() {
+    lib_open = false;
+    document.getElementById('lib-drawer').classList.remove('open');
+  }
+
+  function start_lib_drag(e, mode, payload) {
+    if (!edit_mode || e.button !== 0) return;
+    if (e.target.closest('button')) return;
+    e.preventDefault();
+
+    const startX = e.clientX, startY = e.clientY;
+    const drawer = document.getElementById('lib-drawer');
+    const ghost = document.getElementById('drag-ghost');
+    let dragging = false;
+
+    window.onmousemove = (me) => {
+      if (!dragging && Math.abs(me.clientX - startX) < 5 && Math.abs(me.clientY - startY) < 5) return;
+      if (!dragging) {
+        dragging = true;
+        document.body.classList.add('dragging');
+        if (mode === 'file') {
+          const f = server_files[payload];
+          const icon = f.kind === 'image' ? `<img src="${media_url(f.path)}">` : '<span>📄</span>';
+          const dims = (f.w > 0 && f.h > 0) ? ` (${f.w}×${f.h})` : '';
+          ghost.innerHTML = `${icon}<span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc_html(f.name)}${dims}</span>`;
+        } else {
+          const it = state.items[payload];
+          const icon = it.type === 'image' ? `<img src="${media_url(it.target)}">` : `<span>${it.type==='url'?'🌐':'📄'}</span>`;
+          ghost.innerHTML = `${icon}<span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc_html(it.target)}</span>`;
+        }
+        ghost.classList.add('active');
+      }
+      ghost.style.left = (me.clientX + 12) + 'px';
+      ghost.style.top = (me.clientY + 12) + 'px';
+    };
+
+    window.onmouseup = async (me) => {
+      window.onmousemove = null;
+      window.onmouseup = null;
+      document.body.classList.remove('dragging');
+      ghost.classList.remove('active');
+      if (!dragging) return;
+
+      const drect = drawer.getBoundingClientRect();
+      if (me.clientX <= drect.right) return;
+
+      const dropX = Math.round(me.clientX / sx());
+      const dropY = Math.round(me.clientY / sy());
+      const max_z = state.items.reduce((m, x) => Math.max(m, x.z || 0), 0);
+
+      if (mode === 'file') {
+        const f = server_files[payload];
+        if (!f || (f.kind !== 'image' && f.kind !== 'file')) return;
+        let w = 420, h = 300;
+        if (f.kind === 'image') {
+          const d = await get_image_dims(f.path, f.w, f.h);
+          w = d.w;
+          h = d.h;
+        }
+        const x = Math.max(0, Math.min(state.width - w, Math.round(dropX - w / 2)));
+        const y = Math.max(0, Math.min(state.height - h, Math.round(dropY - h / 2)));
+        state.items.push({
+          type: f.kind === 'image' ? 'image' : 'file',
+          x, y, w, h, target: f.path,
+          schedule_mode: 'always', start_dt: '', end_dt: '',
+          refresh_min: 0, z: max_z + 1, hidden: false
+        });
+        render_stage();
+        if (lib_open) render_library();
+        set_dirty(true);
+        show_status('Добавлено (нажмите «Сохранить»)');
+      } else {
+        const it = state.items[payload];
+        if (!it) return;
+        it.hidden = false;
+        if (is_expired(it)) {
+          it.schedule_mode = 'always';
+          it.end_dt = '';
+        }
+        it.z = max_z + 1;
+        it.x = Math.max(0, Math.min(state.width - it.w, Math.round(dropX - it.w / 2)));
+        it.y = Math.max(0, Math.min(state.height - it.h, Math.round(dropY - it.h / 2)));
+        render_stage();
+        if (lib_open) render_library();
+        set_dirty(true);
+        show_status('На экране (нажмите «Сохранить»)');
+      }
+    };
+  }
+
+  function render_library() {
+    const drawer = document.getElementById('lib-drawer');
+    const hidden_entries = [];
+    state.items.forEach((it, idx) => {
+      if (it.hidden) hidden_entries.push({ it, idx });
+    });
+
+    let body_html = '';
+    if (lib_tab === 'files') {
+      const rows = server_files.length === 0
+        ? '<div class="empty-note">Загрузите HTML или изображения выше, затем перетащите их на экран.</div>'
+        : server_files.map((f, fidx) => {
+            const on_screen = state.items.some(x => !x.hidden && x.target === f.path);
+            const in_hidden = state.items.some(x => x.hidden && x.target === f.path);
+            const st_badge = on_screen
+              ? '<span class="badge ok">На экране</span>'
+              : (in_hidden ? '<span class="badge hid">Скрыт</span>' : '<span class="badge">Свободен</span>');
+            const thumb = f.kind === 'image'
+              ? `<img class="lib-thumb" src="${media_url(f.path)}" alt="">`
+              : `<div class="lib-thumb">${f.kind === 'file' ? '📄' : '📦'}</div>`;
+            const dims = (f.kind === 'image' && f.w > 0 && f.h > 0) ? `<span>${f.w}×${f.h}</span>` : '';
+            const can_drag = (f.kind === 'image' || f.kind === 'file');
+            const ep = f.path.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+            return `
+              <div class="lib-row${can_drag?' draggable':''}" ${can_drag ? `onmousedown="start_lib_drag(event,'file',${fidx})"` : ''} title="${can_drag ? 'Перетащите на экран' : ''}">
+                <div class="lib-info">
+                  ${thumb}
+                  <div class="lib-meta">
+                    <div class="lib-title" title="${esc_html(f.path)}">${esc_html(f.name)}</div>
+                    <div class="lib-sub">${st_badge}${dims}<span>${fmt_size(f.size)}</span></div>
+                  </div>
+                </div>
+                <div class="lib-acts">
+                  <button class="danger sm" onclick="delete_server_file_now('${ep}')" title="Удалить файл с сервера">✕</button>
+                </div>
+              </div>
+            `;
+          }).join('');
+
+      body_html = `
+        <div id="lib-drop-zone" class="drop-zone" onclick="trigger_upload()">
+          + Загрузить HTML / картинки / GIF<br>
+          <span style="font-size:11px;color:#8996a8;">или перетащите файлы с ПК сюда</span>
+        </div>
+        <div class="lib-hint">Перетащите файл мышкой из списка на экран:</div>
+        <div class="lib-list">${rows}</div>
+      `;
+    } else {
+      const rows = hidden_entries.length === 0
+        ? '<div class="empty-note">Скрытых и завершённых по времени элементов пока нет.</div>'
+        : hidden_entries.map(({ it, idx }) => {
+            const exp = is_expired(it);
+            const status_badge = exp
+              ? '<span class="badge exp">Истёк срок</span>'
+              : '<span class="badge hid">Скрыт</span>';
+            const type_lbl = it.type === 'url' ? 'URL' : (it.type === 'file' ? 'HTML' : 'IMG');
+            const thumb = it.type === 'image'
+              ? `<img class="lib-thumb" src="${media_url(it.target)}" alt="">`
+              : `<div class="lib-thumb">${it.type === 'url' ? '🌐' : '📄'}</div>`;
+            const sched = it.schedule_mode === 'range'
+              ? `<span>${fmt_dt_ru(it.start_dt) || '…'} — ${fmt_dt_ru(it.end_dt) || '…'}</span>`
+              : '';
+            return `
+              <div class="lib-row draggable" onmousedown="start_lib_drag(event,'hidden',${idx})" title="Перетащите обратно на экран">
+                <div class="lib-info">
+                  ${thumb}
+                  <div class="lib-meta">
+                    <div class="lib-title" title="${esc_html(it.target)}">${esc_html(it.target)}</div>
+                    <div class="lib-sub"><span class="badge">${type_lbl}</span>${status_badge}${sched}</div>
+                  </div>
+                </div>
+                <div class="lib-acts">
+                  <button class="sm" onclick="open_item_modal(${idx})" title="Настройки">⚙</button>
+                  <button class="danger sm" onclick="delete_hidden_item(${idx})" title="Удалить элемент">✕</button>
+                </div>
+              </div>
+            `;
+          }).join('');
+
+      body_html = `
+        <div class="lib-hint">Перетащите скрытый элемент мышкой обратно на экран:</div>
+        <div class="lib-list">${rows}</div>
+      `;
+    }
+
+    drawer.innerHTML = `
+      <div class="drawer-hdr">
+        <span>Библиотека</span>
+        <button class="sm" onclick="close_library()">✕</button>
+      </div>
+      <div class="tabs">
+        <button class="tab-btn${lib_tab==='files'?' active':''}" onclick="open_library('files')">Файлы (${server_files.length})</button>
+        <button class="tab-btn${lib_tab==='hidden'?' active':''}" onclick="open_library('hidden')">Скрытые (${hidden_entries.length})</button>
+      </div>
+      ${body_html}
+    `;
+
+    const dz = document.getElementById('lib-drop-zone');
+    if (dz) {
+      dz.ondragover = (e) => { e.preventDefault(); dz.classList.add('over'); };
+      dz.ondragleave = () => dz.classList.remove('over');
+      dz.ondrop = (e) => {
+        e.preventDefault();
+        dz.classList.remove('over');
+        if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length > 0) {
+          upload_to_library(e.dataTransfer.files);
+        }
+      };
+    }
+  }
+)html";
+
+    html += R"html(
   function close_modal() {
+    close_calendar();
     document.getElementById('modal-bg').classList.remove('open');
   }
 
@@ -762,6 +1379,7 @@ get_admin_html()
     const inp = document.getElementById('m-z');
     if (inp) inp.value = it.z;
     update_block_geom(i);
+    set_dirty(true);
   }
 
   function set_z_back(i) {
@@ -772,35 +1390,172 @@ get_admin_html()
     const inp = document.getElementById('m-z');
     if (inp) inp.value = it.z;
     update_block_geom(i);
+    set_dirty(true);
   }
 
-  function save_modal_item(i) {
-    const it = state.items[i];
-    if (it) {
-      it.type = document.getElementById('m-type').value;
-      it.target = document.getElementById('m-target').value;
-      it.schedule_mode = document.getElementById('m-sched').value;
-      it.start_dt = document.getElementById('m-start').value;
-      it.end_dt = document.getElementById('m-end').value;
-      it.refresh_min = Math.max(0, parseInt(document.getElementById('m-refresh').value || '0', 10) || 0);
-      it.x = +document.getElementById('m-x').value;
-      it.y = +document.getElementById('m-y').value;
-      it.w = Math.max(80, +document.getElementById('m-w').value);
-      it.h = Math.max(60, +document.getElementById('m-h').value);
-      it.z = parseInt(document.getElementById('m-z').value || '0', 10) || 0;
+  let cal_state = { year: 2026, month: 0, day: 1, hour: 12, minute: 0, on_pick: null };
+
+  function open_calendar(iso_val, on_pick) {
+    let d = new Date();
+    const m = (iso_val || '').match(/^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})/);
+    if (m) {
+      cal_state.year = +m[1];
+      cal_state.month = +m[2] - 1;
+      cal_state.day = +m[3];
+      cal_state.hour = +m[4];
+      cal_state.minute = +m[5];
+    } else {
+      cal_state.year = d.getFullYear();
+      cal_state.month = d.getMonth();
+      cal_state.day = d.getDate();
+      cal_state.hour = d.getHours();
+      cal_state.minute = d.getMinutes();
     }
-    close_modal();
-    apply_state();
+    cal_state.on_pick = on_pick;
+    render_calendar();
+    document.getElementById('cal-bg').classList.add('open');
   }
 
-  function open_item_modal(i) {
+  function close_calendar() {
+    document.getElementById('cal-bg').classList.remove('open');
+  }
+
+  function cal_shift_month(delta) {
+    cal_state.month += delta;
+    if (cal_state.month < 0) { cal_state.month = 11; cal_state.year--; }
+    if (cal_state.month > 11) { cal_state.month = 0; cal_state.year++; }
+    const max_d = new Date(cal_state.year, cal_state.month + 1, 0).getDate();
+    if (cal_state.day > max_d) cal_state.day = max_d;
+    render_calendar();
+  }
+
+  function cal_select_day(d) {
+    cal_state.day = d;
+    render_calendar();
+  }
+
+  function cal_apply() {
+    const p = (n) => String(n).padStart(2, '0');
+    const h = +document.getElementById('cal-hr').value;
+    const min = +document.getElementById('cal-min').value;
+    const iso = `${cal_state.year}-${p(cal_state.month + 1)}-${p(cal_state.day)}T${p(h)}:${p(min)}`;
+    if (cal_state.on_pick) cal_state.on_pick(iso);
+    close_calendar();
+  }
+
+  function cal_now() {
+    if (cal_state.on_pick) cal_state.on_pick(now_iso_minute());
+    close_calendar();
+  }
+
+  function cal_clear() {
+    if (cal_state.on_pick) cal_state.on_pick('');
+    close_calendar();
+  }
+
+  function render_calendar() {
+    const box = document.getElementById('cal-box');
+    const today = new Date();
+    const first_dow = (new Date(cal_state.year, cal_state.month, 1).getDay() + 6) % 7;
+    const days_in_m = new Date(cal_state.year, cal_state.month + 1, 0).getDate();
+
+    let cells = ['Пн','Вт','Ср','Чт','Пт','Сб','Вс'].map(w => `<div class="cal-dow">${w}</div>`).join('');
+    for (let k = 0; k < first_dow; k++) cells += '<div></div>';
+    for (let d = 1; d <= days_in_m; d++) {
+      const is_today = (d === today.getDate() && cal_state.month === today.getMonth() && cal_state.year === today.getFullYear());
+      const is_sel = (d === cal_state.day);
+      cells += `<button type="button" class="cal-day${is_today?' today':''}${is_sel?' sel':''}" onclick="cal_select_day(${d})">${d}</button>`;
+    }
+
+    let hrs = '', mins = '';
+    for (let h = 0; h < 24; h++) {
+      const s = String(h).padStart(2, '0');
+      hrs += `<option value="${h}"${h===cal_state.hour?' selected':''}>${s}</option>`;
+    }
+    for (let m = 0; m < 60; m++) {
+      const s = String(m).padStart(2, '0');
+      mins += `<option value="${m}"${m===cal_state.minute?' selected':''}>${s}</option>`;
+    }
+
+    box.innerHTML = `
+      <div class="cal-top">
+        <button type="button" onclick="cal_shift_month(-1)">‹</button>
+        <span>${MONTHS_RU[cal_state.month]} ${cal_state.year}</span>
+        <button type="button" onclick="cal_shift_month(1)">›</button>
+      </div>
+      <div class="cal-grid">${cells}</div>
+      <div class="cal-time">
+        <span>Время:</span>
+        <select id="cal-hr" onchange="cal_state.hour=+this.value">${hrs}</select>
+        <span>:</span>
+        <select id="cal-min" onchange="cal_state.minute=+this.value">${mins}</select>
+      </div>
+      <div class="cal-foot">
+        <button type="button" onclick="cal_clear()">Очистить</button>
+        <button type="button" onclick="cal_now()">Сейчас</button>
+        <button type="button" class="primary" onclick="cal_apply()">Выбрать</button>
+      </div>
+    `;
+  }
+
+  function read_modal_into_item(i) {
     const it = state.items[i];
     if (!it) return;
-    const accept = it.type === 'image' ? 'image/*' : '.html,.htm';
+    it.type = document.getElementById('m-type').value;
+    it.target = document.getElementById('m-target').value;
+    it.schedule_mode = document.getElementById('m-sched').value;
+    it.start_dt = document.getElementById('m-start-iso').value;
+    it.end_dt = document.getElementById('m-end-iso').value;
+    it.refresh_min = Math.max(0, parseInt(document.getElementById('m-refresh').value || '0', 10) || 0);
+    it.x = +document.getElementById('m-x').value;
+    it.y = +document.getElementById('m-y').value;
+    it.w = Math.max(16, +document.getElementById('m-w').value);
+    it.h = Math.max(16, +document.getElementById('m-h').value);
+    it.z = parseInt(document.getElementById('m-z').value || '0', 10) || 0;
+  }
+
+  function save_modal_item(i, force_show) {
+    read_modal_into_item(i);
+    const it = state.items[i];
+    if (it && force_show) {
+      it.hidden = false;
+      if (is_expired(it)) {
+        it.schedule_mode = 'always';
+        it.end_dt = '';
+      }
+    }
+    close_modal();
+    render_stage();
+    if (lib_open) render_library();
+    set_dirty(true);
+    show_status('Применено (нажмите «Сохранить»)');
+  }
+
+  function pick_start_dt(i) {
+    const cur = document.getElementById('m-start-iso').value;
+    open_calendar(cur, (iso) => {
+      document.getElementById('m-start-iso').value = iso;
+      document.getElementById('m-start-disp').value = fmt_dt_ru(iso);
+      if (state.items[i]) { state.items[i].start_dt = iso; update_block_geom(i); set_dirty(true); }
+    });
+  }
+
+  function pick_end_dt(i) {
+    const cur = document.getElementById('m-end-iso').value;
+    open_calendar(cur, (iso) => {
+      document.getElementById('m-end-iso').value = iso;
+      document.getElementById('m-end-disp').value = fmt_dt_ru(iso);
+      if (state.items[i]) { state.items[i].end_dt = iso; update_block_geom(i); set_dirty(true); }
+    });
+  }
+
+  async function open_item_modal(i) {
+    const it = state.items[i];
+    if (!it) return;
     const box = document.getElementById('modal-box');
     box.innerHTML = `
       <div class="modal-hdr">
-        <span>Настройки элемента #${i + 1}</span>
+        <span>Настройки элемента #${i + 1}${it.hidden ? ' (в Библиотеке)' : ''}</span>
         <button onclick="close_modal()">✕</button>
       </div>
       <div class="row"><label>Тип:</label>
@@ -814,8 +1569,8 @@ get_admin_html()
         <input type="text" id="m-target">
       </div>
       ${it.type !== 'url' ? `
-      <div class="row"><label>Загрузить:</label>
-        <input type="file" id="m-upload" accept="${accept}">
+      <div class="row"><label>Из библиотеки:</label>
+        <select id="m-lib-pick"><option value="">— Выбрать загруженный файл —</option></select>
       </div>` : ''}
       <div class="row" style="display:${it.type==='image'?'none':'flex'}">
         <label>Обновлять (мин):</label>
@@ -828,8 +1583,16 @@ get_admin_html()
         </select>
       </div>
       <div id="m-sched-box" style="display:${it.schedule_mode==='range'?'flex':'none'};flex-direction:column;gap:8px;">
-        <div class="row"><label>Начало:</label><input type="datetime-local" id="m-start"></div>
-        <div class="row"><label>Конец:</label><input type="datetime-local" id="m-end"></div>
+        <div class="row"><label>Начало:</label>
+          <input type="hidden" id="m-start-iso">
+          <input type="text" id="m-start-disp" class="dt-inp" readonly placeholder="Не задано (нажмите)" onclick="pick_start_dt(${i})">
+          <button type="button" onclick="pick_start_dt(${i})" title="Открыть календарь">📅</button>
+        </div>
+        <div class="row"><label>Конец:</label>
+          <input type="hidden" id="m-end-iso">
+          <input type="text" id="m-end-disp" class="dt-inp" readonly placeholder="Не задано (нажмите)" onclick="pick_end_dt(${i})">
+          <button type="button" onclick="pick_end_dt(${i})" title="Открыть календарь">📅</button>
+        </div>
       </div>
       <div class="row"><label>Позиция:</label>
         X:<input class="num" type="number" id="m-x">
@@ -845,8 +1608,10 @@ get_admin_html()
         <button type="button" onclick="set_z_front(${i})">Вперёд</button>
       </div>
       <div class="modal-foot">
-        <button class="danger" onclick="del_item(${i})">Удалить</button>
-        <button class="primary" onclick="save_modal_item(${i})">Сохранить</button>
+        ${it.hidden
+          ? `<button class="warn" onclick="save_modal_item(${i}, true)">На экран</button>`
+          : `<button class="warn" onclick="hide_item(${i})">Скрыть</button>`}
+        <button class="primary" onclick="save_modal_item(${i}, false)">Применить</button>
       </div>
     `;
 
@@ -854,8 +1619,10 @@ get_admin_html()
     document.getElementById('m-target').value = it.target;
     document.getElementById('m-refresh').value = it.refresh_min || 0;
     document.getElementById('m-sched').value = it.schedule_mode || 'always';
-    document.getElementById('m-start').value = it.start_dt || '';
-    document.getElementById('m-end').value = it.end_dt || '';
+    document.getElementById('m-start-iso').value = it.start_dt || '';
+    document.getElementById('m-start-disp').value = fmt_dt_ru(it.start_dt || '');
+    document.getElementById('m-end-iso').value = it.end_dt || '';
+    document.getElementById('m-end-disp').value = fmt_dt_ru(it.end_dt || '');
     document.getElementById('m-x').value = it.x;
     document.getElementById('m-y').value = it.y;
     document.getElementById('m-w').value = it.w;
@@ -867,37 +1634,54 @@ get_admin_html()
     document.getElementById('m-type').onchange = (e) => {
       it.type = e.target.value;
       render_stage();
+      set_dirty(true);
       open_item_modal(i);
     };
-    document.getElementById('m-target').oninput = (e) => { it.target = e.target.value; };
-    document.getElementById('m-refresh').oninput = (e) => { it.refresh_min = Math.max(0, +e.target.value || 0); };
+    document.getElementById('m-target').oninput = (e) => { it.target = e.target.value; set_dirty(true); };
+    document.getElementById('m-refresh').oninput = (e) => { it.refresh_min = Math.max(0, +e.target.value || 0); set_dirty(true); };
     document.getElementById('m-sched').onchange = (e) => {
       it.schedule_mode = e.target.value;
       document.getElementById('m-sched-box').style.display = it.schedule_mode === 'range' ? 'flex' : 'none';
       update_block_geom(i);
+      set_dirty(true);
     };
-    document.getElementById('m-start').onchange = (e) => { it.start_dt = e.target.value; update_block_geom(i); };
-    document.getElementById('m-start').oninput = (e) => { it.start_dt = e.target.value; update_block_geom(i); };
-    document.getElementById('m-end').onchange = (e) => { it.end_dt = e.target.value; update_block_geom(i); };
-    document.getElementById('m-end').oninput = (e) => { it.end_dt = e.target.value; update_block_geom(i); };
 
-    const up = document.getElementById('m-upload');
-    if (up) {
-      up.onchange = (e) => {
-        upload_file(e.target.files[0], (p) => {
-          it.target = p;
-          document.getElementById('m-target').value = p;
-          render_stage();
-        });
+    const pick = document.getElementById('m-lib-pick');
+    if (pick) {
+      const files = await fetch_server_files();
+      files.filter(f => (it.type === 'image' ? f.kind === 'image' : f.kind === 'file')).forEach(f => {
+        const opt = document.createElement('option');
+        opt.value = f.path;
+        const dims = (f.kind === 'image' && f.w > 0 && f.h > 0) ? `, ${f.w}×${f.h}` : '';
+        opt.textContent = `${f.name} (${fmt_size(f.size)}${dims})`;
+        if (it.target === f.path) opt.selected = true;
+        pick.appendChild(opt);
+      });
+      pick.onchange = async (e) => {
+        if (!e.target.value) return;
+        it.target = e.target.value;
+        document.getElementById('m-target').value = e.target.value;
+        if (it.type === 'image') {
+          const f = files.find(x => x.path === e.target.value);
+          const d = await get_image_dims(e.target.value, f ? f.w : 0, f ? f.h : 0);
+          it.w = d.w;
+          it.h = d.h;
+          document.getElementById('m-w').value = it.w;
+          document.getElementById('m-h').value = it.h;
+        }
+        render_stage();
+        set_dirty(true);
       };
     }
-    document.getElementById('m-x').oninput = (e) => { it.x = +e.target.value; update_block_geom(i); };
-    document.getElementById('m-y').oninput = (e) => { it.y = +e.target.value; update_block_geom(i); };
-    document.getElementById('m-w').oninput = (e) => { it.w = Math.max(80, +e.target.value); update_block_geom(i); };
-    document.getElementById('m-h').oninput = (e) => { it.h = Math.max(60, +e.target.value); update_block_geom(i); };
+
+    document.getElementById('m-x').oninput = (e) => { it.x = +e.target.value; update_block_geom(i); set_dirty(true); };
+    document.getElementById('m-y').oninput = (e) => { it.y = +e.target.value; update_block_geom(i); set_dirty(true); };
+    document.getElementById('m-w').oninput = (e) => { it.w = Math.max(16, +e.target.value); update_block_geom(i); set_dirty(true); };
+    document.getElementById('m-h').oninput = (e) => { it.h = Math.max(16, +e.target.value); update_block_geom(i); set_dirty(true); };
     document.getElementById('m-z').oninput = (e) => {
       it.z = parseInt(e.target.value || '0', 10) || 0;
       update_block_geom(i);
+      set_dirty(true);
     };
   }
 
@@ -920,7 +1704,7 @@ get_admin_html()
       </div>
       <div class="modal-foot">
         <span></span>
-        <button class="primary" onclick="close_modal();apply_state();">Сохранить</button>
+        <button class="primary" onclick="close_modal();render_stage();set_dirty(true);show_status('Применено (нажмите «Сохранить»)');">Применить</button>
       </div>
     `;
     document.getElementById('m-bg').value = state.background;
@@ -931,21 +1715,27 @@ get_admin_html()
     document.getElementById('m-bg').oninput = (e) => {
       state.background = e.target.value;
       document.getElementById('stage').style.backgroundImage = `url('${media_url(state.background)}')`;
+      set_dirty(true);
     };
-    document.getElementById('m-up-bg').onchange = (e) => {
-      upload_file(e.target.files[0], (p) => {
+    document.getElementById('m-up-bg').onchange = async (e) => {
+      if (!e.target.files[0]) return;
+      show_status('Загрузка...');
+      const p = await upload_single_file(e.target.files[0]);
+      if (p) {
         state.background = p;
         document.getElementById('m-bg').value = p;
         document.getElementById('stage').style.backgroundImage = `url('${media_url(p)}')`;
-      });
+        set_dirty(true);
+        show_status('Фон загружен (нажмите «Сохранить»)');
+      }
     };
-    document.getElementById('m-sw').onchange = (e) => { state.width = Math.max(640, +e.target.value); render_stage(); };
-    document.getElementById('m-sh').onchange = (e) => { state.height = Math.max(480, +e.target.value); render_stage(); };
+    document.getElementById('m-sw').onchange = (e) => { state.width = Math.max(640, +e.target.value); render_stage(); set_dirty(true); };
+    document.getElementById('m-sh').onchange = (e) => { state.height = Math.max(480, +e.target.value); render_stage(); set_dirty(true); };
   }
 
   async function apply_state() {
     state.items.forEach((it, i) => {
-      if (it.type === 'image') return;
+      if (it.hidden || it.type === 'image') return;
       const ifr = document.querySelector('#blk-' + i + ' iframe');
       if (!ifr) return;
       try {
@@ -973,7 +1763,8 @@ get_admin_html()
         encodeURIComponent(it.start_dt || ''),
         encodeURIComponent(it.end_dt || ''),
         it.refresh_min || 0,
-        it.z || 0
+        it.z || 0,
+        it.hidden ? 1 : 0
       ].join('|'));
     });
     const r = await fetch('/api/apply', { method: 'POST', body: lines.join('\n') });
@@ -984,8 +1775,10 @@ get_admin_html()
       return;
     }
     if (r.ok) {
+      set_dirty(false);
       show_status('Сохранено!');
       render_stage();
+      if (lib_open) render_library();
     } else {
       show_status('Ошибка сохранения');
     }
@@ -1004,13 +1797,30 @@ get_admin_html()
   }
 
   window.onresize = () => render_stage();
-  setInterval(() => state.items.forEach((_, i) => update_block_geom(i)), 15000);
+  setInterval(() => {
+    let expired_any = false;
+    state.items.forEach((it, i) => {
+      if (!it.hidden && is_expired(it)) {
+        it.hidden = true;
+        expired_any = true;
+      } else if (!it.hidden) {
+        update_block_geom(i);
+      }
+    });
+    if (expired_any) {
+      render_stage();
+      if (lib_open) render_library();
+    }
+  }, 10000);
+
   check_auth();
   load_state();
 </script>
 </body>
 </html>
 )html";
+
+    return html;
 }
 
 void
@@ -1121,7 +1931,36 @@ http_server_loop(int port, std::string base_dir)
         } else if (req.rfind("GET /api/state", 0) == 0) {
             ctype = "application/json; charset=utf-8";
             std::lock_guard<std::mutex> lock(state_mtx);
+            sweep_expired_locked(base_dir);
             body = serialize_state_json(global_cfg);
+        } else if (req.rfind("GET /api/files", 0) == 0) {
+            ctype = "application/json; charset=utf-8";
+            if (!is_request_authed(hdrs)) {
+                status = "401 Unauthorized";
+                body = "{\"error\":\"unauthorized\"}";
+            } else {
+                body = serialize_files_json(base_dir);
+            }
+        } else if (req.rfind("POST /api/delete_file", 0) == 0 && hdr_end != std::string::npos) {
+            ctype = "application/json; charset=utf-8";
+            if (!is_request_authed(hdrs)) {
+                status = "401 Unauthorized";
+                body = "{\"error\":\"unauthorized\"}";
+            } else {
+                std::string payload = req.substr(hdr_end + 4);
+                std::string rel;
+                if (payload.rfind("path=", 0) == 0) {
+                    rel = url_decode(payload.substr(5));
+                    while (!rel.empty() && (rel.back() == '\r' || rel.back() == '\n')) rel.pop_back();
+                }
+                for (char& c : rel) if (c == '\\') c = '/';
+                bool deleted = false;
+                if (rel.rfind("uploads/", 0) == 0 && rel.find("..") == std::string::npos) {
+                    std::error_code ec;
+                    deleted = fs::remove(resolve_path(base_dir, rel), ec);
+                }
+                body = std::string("{\"ok\":true,\"deleted\":") + (deleted ? "true}" : "false}");
+            }
         } else if (req.rfind("POST /api/upload", 0) == 0 && hdr_end != std::string::npos) {
             if (!is_request_authed(hdrs)) {
                 status = "401 Unauthorized";
@@ -1134,7 +1973,7 @@ http_server_loop(int port, std::string base_dir)
                 size_t npos = first_line.find("name=");
                 if (npos != std::string::npos) {
                     size_t endp = first_line.find_first_of(" &", npos + 5);
-                    fname = sanitize_filename(url_decode(first_line.substr(npos + 5, endp - (npos + 5))));
+                    fname = sanitize_filename(base_dir, url_decode(first_line.substr(npos + 5, endp - (npos + 5))));
                 }
 
                 std::error_code ec;
@@ -1213,14 +2052,15 @@ http_server_loop(int port, std::string base_dir)
                             it.type = pts[0];
                             it.x = std::atoi(pts[1].c_str());
                             it.y = std::atoi(pts[2].c_str());
-                            it.w = std::max(80, std::atoi(pts[3].c_str()));
-                            it.h = std::max(60, std::atoi(pts[4].c_str()));
+                            it.w = std::max(16, std::atoi(pts[3].c_str()));
+                            it.h = std::max(16, std::atoi(pts[4].c_str()));
                             it.target = url_decode(pts[5]);
                             if (pts.size() >= 7 && !pts[6].empty()) it.schedule_mode = pts[6];
                             if (pts.size() >= 8) it.start_dt = url_decode(pts[7]);
                             if (pts.size() >= 9) it.end_dt = url_decode(pts[8]);
                             if (pts.size() >= 10) it.refresh_min = std::max(0, std::atoi(pts[9].c_str()));
                             if (pts.size() >= 11) it.z = std::atoi(pts[10].c_str());
+                            if (pts.size() >= 12) it.hidden = (std::atoi(pts[11].c_str()) != 0);
                             next_cfg.items.push_back(it);
                         }
                     }
@@ -1584,6 +2424,8 @@ main(int argc, char* argv[])
     {
         std::lock_guard<std::mutex> lock(state_mtx);
         global_cfg = load_config(base_dir);
+        sweep_expired_locked(base_dir);
+        reload_requested = false;
     }
 
     int port = global_cfg.port;
@@ -1617,10 +2459,12 @@ main(int argc, char* argv[])
         std::string now_iso = current_local_iso_minute();
 
         for (const auto& it : cfg.items) {
+            if (it.hidden) continue;
+
             int px = static_cast<int>(std::lround(static_cast<double>(it.x) * draw_w / cfg.width));
             int py = static_cast<int>(std::lround(static_cast<double>(it.y) * draw_h / cfg.height));
-            int pw = std::max(80, static_cast<int>(std::lround(static_cast<double>(it.w) * draw_w / cfg.width)));
-            int ph = std::max(60, static_cast<int>(std::lround(static_cast<double>(it.h) * draw_h / cfg.height)));
+            int pw = std::max(16, static_cast<int>(std::lround(static_cast<double>(it.w) * draw_w / cfg.width)));
+            int ph = std::max(16, static_cast<int>(std::lround(static_cast<double>(it.h) * draw_h / cfg.height)));
 
             if (it.type == "image") {
                 CefRefPtr<panel_item> item = new panel_item(it, px, py, pw, ph, resolve_path(base_dir, it.target));
@@ -1675,6 +2519,26 @@ main(int argc, char* argv[])
     bool running = true;
 
     while (running) {
+        auto now_tp = std::chrono::steady_clock::now();
+        if (std::chrono::duration_cast<std::chrono::seconds>(now_tp - last_periodic_check).count() >= 1) {
+            last_periodic_check = now_tp;
+            {
+                std::lock_guard<std::mutex> lock(state_mtx);
+                sweep_expired_locked(base_dir);
+            }
+            std::string now_iso = current_local_iso_minute();
+            for (auto& p : panels) {
+                p->m_visible = is_item_active(p->m_spec, now_iso);
+                if (p->m_browser && p->m_spec.refresh_min > 0) {
+                    auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(now_tp - p->m_last_refresh).count();
+                    if (elapsed >= static_cast<long long>(p->m_spec.refresh_min) * 60) {
+                        p->m_last_refresh = now_tp;
+                        p->m_browser->ReloadIgnoreCache();
+                    }
+                }
+            }
+        }
+
         {
             bool need_reload = false;
             app_settings cfg_copy;
@@ -1688,22 +2552,6 @@ main(int argc, char* argv[])
             }
             if (need_reload) {
                 rebuild_panels(cfg_copy);
-            }
-        }
-
-        auto now_tp = std::chrono::steady_clock::now();
-        if (std::chrono::duration_cast<std::chrono::seconds>(now_tp - last_periodic_check).count() >= 1) {
-            last_periodic_check = now_tp;
-            std::string now_iso = current_local_iso_minute();
-            for (auto& p : panels) {
-                p->m_visible = is_item_active(p->m_spec, now_iso);
-                if (p->m_browser && p->m_spec.refresh_min > 0) {
-                    auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(now_tp - p->m_last_refresh).count();
-                    if (elapsed >= static_cast<long long>(p->m_spec.refresh_min) * 60) {
-                        p->m_last_refresh = now_tp;
-                        p->m_browser->ReloadIgnoreCache();
-                    }
-                }
             }
         }
 

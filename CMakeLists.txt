@@ -51,7 +51,12 @@ target_include_directories(MinimalCefWorkspace PRIVATE
 )
 
 if(WIN32)
-    target_compile_definitions(MinimalCefWorkspace PRIVATE _WIN32_WINNT=0x0601 WINVER=0x0601)
+    target_compile_definitions(MinimalCefWorkspace PRIVATE
+        _WIN32_WINNT=0x0601
+        WINVER=0x0601
+        _DISABLE_CONSTEXPR_MUTEX_CONSTRUCTOR
+    )
+
     target_compile_options(MinimalCefWorkspace PRIVATE /utf-8 /wd4996)
 
     target_link_libraries(MinimalCefWorkspace PRIVATE
