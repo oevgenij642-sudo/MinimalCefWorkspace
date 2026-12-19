@@ -1,12 +1,14 @@
 cd ~/MinimalCefWorkspace
 mkdir -p .github/workflows
 cat << 'EOF' > .github/workflows/build_windows.yml
-name: Build Universal Windows EXE (Win7 - Win11)
+name: "Build Universal Windows EXE (Win7 - Win11)"
 
 on:
   workflow_dispatch:
   push:
-    branches: [ main, master ]
+    branches:
+      - main
+      - master
 
 jobs:
   build:
