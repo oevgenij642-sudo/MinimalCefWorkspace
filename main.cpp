@@ -633,7 +633,8 @@ get_admin_html()
     flex: 1; overflow-y: auto; padding-right: 2px;
   }
   .lib-row {
-    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+)html";
+    html += R"html(    display: flex; align-items: center; justify-content: space-between; gap: 8px;
     background: #14171c; border: 1px solid #323842; border-radius: 4px; padding: 7px 8px;
   }
   .lib-row.draggable { cursor: grab; }
@@ -715,7 +716,8 @@ get_admin_html()
   .cal-grid { display: grid; grid-template-columns: repeat(7, 1fr); gap: 3px; text-align: center; }
   .cal-dow { font-size: 11px; color: #8d97a6; padding: 4px 0; }
   .cal-day {
-    padding: 6px 0; border-radius: 3px; cursor: pointer; font-size: 12px;
+)html";
+    html += R"html(    padding: 6px 0; border-radius: 3px; cursor: pointer; font-size: 12px;
     background: #252a33; border: 1px solid transparent; color: #e4e4e4;
   }
   .cal-day:hover { background: #363e4b; border-color: #5a6678; }
@@ -876,7 +878,8 @@ get_admin_html()
         <button onclick="close_modal()">✕</button>
       </div>
       <form onsubmit="event.preventDefault();submit_login();" style="display:flex;flex-direction:column;gap:10px;">
-        <div class="row"><label>Логин:</label><input type="text" id="l-user" value="admin" autocomplete="username"></div>
+)html";
+    html += R"html(        <div class="row"><label>Логин:</label><input type="text" id="l-user" value="admin" autocomplete="username"></div>
         <div class="row"><label>Пароль:</label><input type="password" id="l-pass" autocomplete="current-password"></div>
         <div class="err" id="l-err"></div>
         <div class="modal-foot">
@@ -997,7 +1000,8 @@ get_admin_html()
   };
 
   function add_item(type) {
-    const def = type === 'url' ? 'https://example.com' : (type === 'file' ? 'demo_local.html' : 'background.png');
+)html";
+    html += R"html(    const def = type === 'url' ? 'https://example.com' : (type === 'file' ? 'demo_local.html' : 'background.png');
     const max_z = state.items.reduce((m, x) => Math.max(m, x.z || 0), 0);
     state.items.push({
       type, x: 60, y: 60, w: 420, h: 300, target: def,
@@ -1169,7 +1173,8 @@ get_admin_html()
   }
 
   function start_lib_drag(e, mode, payload) {
-    if (!edit_mode || e.button !== 0) return;
+)html";
+    html += R"html(    if (!edit_mode || e.button !== 0) return;
     if (e.target.closest('button')) return;
     e.preventDefault();
 
@@ -1265,7 +1270,8 @@ get_admin_html()
       const rows = server_files.length === 0
         ? '<div class="empty-note">Загрузите HTML или изображения выше, затем перетащите их на экран.</div>'
         : server_files.map((f, fidx) => {
-            const on_screen = state.items.some(x => !x.hidden && x.target === f.path);
+)html";
+    html += R"html(            const on_screen = state.items.some(x => !x.hidden && x.target === f.path);
             const in_hidden = state.items.some(x => x.hidden && x.target === f.path);
             const st_badge = on_screen
               ? '<span class="badge ok">На экране</span>'
@@ -1330,7 +1336,8 @@ get_admin_html()
                 </div>
               </div>
             `;
-          }).join('');
+)html";
+    html += R"html(          }).join('');
 
       body_html = `
         <div class="lib-hint">Перетащите скрытый элемент мышкой обратно на экран:</div>
@@ -1480,7 +1487,8 @@ get_admin_html()
     box.innerHTML = `
       <div class="cal-top">
         <button type="button" onclick="cal_shift_month(-1)">‹</button>
-        <span>${MONTHS_RU[cal_state.month]} ${cal_state.year}</span>
+)html";
+    html += R"html(        <span>${MONTHS_RU[cal_state.month]} ${cal_state.year}</span>
         <button type="button" onclick="cal_shift_month(1)">›</button>
       </div>
       <div class="cal-grid">${cells}</div>
@@ -1576,7 +1584,8 @@ get_admin_html()
         <label>Обновлять (мин):</label>
         <input type="number" min="0" id="m-refresh" title="0 — выключено">
       </div>
-      <div class="row"><label>Показ:</label>
+)html";
+    html += R"html(      <div class="row"><label>Показ:</label>
         <select id="m-sched">
           <option value="always">Всегда</option>
           <option value="range">По расписанию</option>
@@ -1652,7 +1661,8 @@ get_admin_html()
       files.filter(f => (it.type === 'image' ? f.kind === 'image' : f.kind === 'file')).forEach(f => {
         const opt = document.createElement('option');
         opt.value = f.path;
-        const dims = (f.kind === 'image' && f.w > 0 && f.h > 0) ? `, ${f.w}×${f.h}` : '';
+)html";
+    html += R"html(        const dims = (f.kind === 'image' && f.w > 0 && f.h > 0) ? `, ${f.w}×${f.h}` : '';
         opt.textContent = `${f.name} (${fmt_size(f.size)}${dims})`;
         if (it.target === f.path) opt.selected = true;
         pick.appendChild(opt);
@@ -1739,7 +1749,8 @@ get_admin_html()
       const ifr = document.querySelector('#blk-' + i + ' iframe');
       if (!ifr) return;
       try {
-        const href = ifr.contentWindow.location.href;
+)html";
+    html += R"html(        const href = ifr.contentWindow.location.href;
         if (href && href !== 'about:blank') {
           if (it.type === 'file' && href.includes('/media/')) {
             it.target = decodeURIComponent(href.split('/media/')[1]);
