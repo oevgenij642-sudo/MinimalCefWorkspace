@@ -54,6 +54,7 @@ using sock_t = int;
 #include "include/cef_life_span_handler.h"
 #include "include/cef_load_handler.h"
 #include "include/cef_display_handler.h"
+#include "include/cef_request_handler.h"
 #include "include/wrapper/cef_helpers.h"
 
 namespace fs = std::filesystem;
@@ -411,7 +412,7 @@ format_cef_url(const std::string& base_dir, const std::string& type, const std::
 {
     std::string val = trim_str(raw);
     for (char& c : val) {
-        if (c == '\\') c = '/';
+        if (c == '\') c = '/';
     }
 
     if (type == "file") {
@@ -2316,7 +2317,8 @@ class panel_item : public CefClient,
                    public CefRenderHandler,
                    public CefLifeSpanHandler,
                    public CefLoadHandler,
-                   public CefDisplayHandler {
+                   public CefDisplayHandler,
+                   public CefRequestHandler {
 public:
     item_spec m_spec;
     int m_item_idx = -1;
@@ -2340,6 +2342,7 @@ public:
     bool m_updated = false;
     bool m_retry_pending = false;
     bool m_http_fallback_tried = false;
+    int m_https_upgrades = 0;
     std::string m_retry_url;
     std::chrono::steady_clock::time_point m_next_retry{};
 
@@ -2451,6 +2454,37 @@ public:
     CefRefPtr<CefLifeSpanHandler> GetLifeSpanHandler() override { return this; }
     CefRefPtr<CefLoadHandler> GetLoadHandler() override { return this; }
     CefRefPtr<CefDisplayHandler> GetDisplayHandler() override { return this; }
+    CefRefPtr<CefRequestHandler> GetRequestHandler() override { return this; }
+
+    bool OnBeforeBrowse(CefRefPtr<CefBrowser> browser,
+                        CefRefPtr<CefFrame> frame,
+                        CefRefPtr<CefRequest> request,
+                        bool user_gesture,
+                        bool is_redirect) override
+    {
+        if (frame && frame->IsMain() && request) {
+            std::string url = request->GetURL().ToString();
+            bool allow_http = false;
+            int upgrades = 0;
+            {
+                std::lock_guard<std::mutex> lock(m_mtx);
+                allow_http = m_http_fallback_tried;
+                upgrades = m_https_upgrades;
+            }
+            if (!allow_http && upgrades < 5 && starts_with_icase(url, "http://")) {
+                {
+                    std::lock_guard<std::mutex> lock(m_mtx);
+                    ++m_https_upgrades;
+                }
+                std::string https_url = "https://" + url.substr(7);
+                append_log(g_base_dir, std::string("CEF HTTP->HTTPS ") +
+                           (is_redirect ? "(redirect) " : "") + url + " -> " + https_url);
+                frame->LoadURL(https_url);
+                return true;
+            }
+        }
+        return false;
+    }
 
     void OnFullscreenModeChange(CefRefPtr<CefBrowser> browser, bool fullscreen) override
     {
