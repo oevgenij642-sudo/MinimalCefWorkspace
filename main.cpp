@@ -167,6 +167,29 @@ append_log(const std::string& base_dir, const std::string& msg)
 }
 
 bool
+starts_with_icase(const std::string& str, const std::string& pref)
+{
+    if (str.size() < pref.size()) return false;
+    for (size_t i = 0; i < pref.size(); ++i) {
+        if (std::tolower(static_cast<unsigned char>(str[i])) !=
+            std::tolower(static_cast<unsigned char>(pref[i]))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+std::string
+trim_str(const std::string& s)
+{
+    size_t a = 0;
+    while (a < s.size() && std::isspace(static_cast<unsigned char>(s[a]))) ++a;
+    size_t b = s.size();
+    while (b > a && std::isspace(static_cast<unsigned char>(s[b - 1]))) --b;
+    return s.substr(a, b - a);
+}
+
+bool
 ends_with_icase(const std::string& str, const std::string& suf)
 {
     if (str.size() < suf.size()) return false;
@@ -386,20 +409,23 @@ resolve_path(const std::string& base_dir, const std::string& raw)
 std::string
 format_cef_url(const std::string& base_dir, const std::string& type, const std::string& raw)
 {
-    std::string val = raw;
+    std::string val = trim_str(raw);
     for (char& c : val) {
         if (c == '\\') c = '/';
     }
 
     if (type == "file") {
-        if (val.rfind("file://", 0) == 0) return val;
+        if (starts_with_icase(val, "file://")) return val;
         std::string full = resolve_path(base_dir, val);
         if (!full.empty() && full[0] == '/') return "file://" + full;
         return "file:///" + full;
     }
 
-    if (val.rfind("http://", 0) == 0 || val.rfind("https://", 0) == 0 || val.rfind("file://", 0) == 0) {
+    if (starts_with_icase(val, "file://") || starts_with_icase(val, "https://")) {
         return val;
+    }
+    if (starts_with_icase(val, "http://")) {
+        return "https://" + val.substr(7);
     }
     return "https://" + val;
 }
@@ -1525,7 +1551,10 @@ get_admin_html()
     const it = state.items[i];
     if (!it) return;
     it.type = document.getElementById('m-type').value;
-    it.target = document.getElementById('m-target').value;
+    it.target = document.getElementById('m-target').value.trim();
+    if (it.type === 'url' && it.target && !/^[a-zA-Z]+:\/\//.test(it.target)) {
+      it.target = 'https://' + it.target;
+    }
     it.schedule_mode = document.getElementById('m-sched').value;
     it.start_dt = document.getElementById('m-start-iso').value;
     it.end_dt = document.getElementById('m-end-iso').value;
@@ -2310,6 +2339,7 @@ public:
     std::vector<uint8_t> m_buf;
     bool m_updated = false;
     bool m_retry_pending = false;
+    bool m_http_fallback_tried = false;
     std::string m_retry_url;
     std::chrono::steady_clock::time_point m_next_retry{};
 
@@ -2480,6 +2510,15 @@ public:
         if (errorCode == ERR_ABORTED || !frame || !frame->IsMain()) return;
         std::string url = failedUrl.ToString();
         if (url.rfind("data:", 0) == 0) return;
+        int ec = static_cast<int>(errorCode);
+        if (starts_with_icase(url, "https://") && starts_with_icase(trim_str(m_spec.target), "http://") &&
+            !m_http_fallback_tried && (ec == -107 || ec == -113 || ec == -100 || ec == -324)) {
+            m_http_fallback_tried = true;
+            std::string fb = "http://" + url.substr(8);
+            append_log(g_base_dir, "CEF HTTPS->HTTP fallback URL=" + fb);
+            frame->LoadURL(fb);
+            return;
+        }
         std::string err = errorText.ToString();
         {
             std::lock_guard<std::mutex> lock(m_mtx);
