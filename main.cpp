@@ -32,6 +32,9 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#ifdef _MSC_VER
+#pragma comment(linker, "/SUBSYSTEM:windows /ENTRY:mainCRTStartup")
+#endif
 using sock_t = SOCKET;
 #define CLOSE_SOCK closesocket
 #define INVALID_SOCK INVALID_SOCKET
@@ -801,7 +804,6 @@ get_admin_html()
     <button class="edit-only" onclick="toggle_library()">Библиотека<span id="lib-cnt"></span></button>
     <button class="edit-only" onclick="open_screen_modal()">Фон / Экран</button>
     <button id="save-btn" class="primary edit-only" onclick="apply_state()">Сохранить</button>
-    <button id="preview-btn" onclick="toggle_preview_mode()" title="Показ сайтов: живой снимок с экрана панели или iframe">Вид: С экрана</button>
     <button id="toggle-btn" class="warn" onclick="on_edit_click()">Редактировать</button>
     <button class="danger auth-only" onclick="reboot_pc()">Перезагрузить ПК</button>
     <button class="auth-only" onclick="do_logout()">Выйти</button>
@@ -827,7 +829,6 @@ get_admin_html()
   let lib_open = false;
   let lib_tab = 'files';
   let has_unsaved = false;
-  let live_preview = true;
   let prev_tick = 0;
 
   const MONTHS_RU = [
@@ -837,13 +838,6 @@ get_admin_html()
 
   function sx() { return window.innerWidth / state.width; }
   function sy() { return window.innerHeight / state.height; }
-
-  function toggle_preview_mode() {
-    live_preview = !live_preview;
-    const btn = document.getElementById('preview-btn');
-    if (btn) btn.textContent = live_preview ? 'Вид: С экрана' : 'Вид: Iframe';
-    render_stage();
-  }
 
   function set_dirty(flag) {
     has_unsaved = !!flag;
@@ -1145,7 +1139,7 @@ get_admin_html()
         const img = document.createElement('img');
         img.src = media_url(it.target);
         el.appendChild(img);
-      } else if (it.type === 'url' && live_preview) {
+      } else if (it.type === 'url') {
         const ph = document.createElement('div');
         ph.className = 'prev-ph';
         ph.textContent = has_unsaved ? ('Нажмите «Сохранить» для превью: ' + it.target) : ('Загрузка с экрана: ' + it.target);
@@ -1160,7 +1154,7 @@ get_admin_html()
         el.appendChild(img);
       } else {
         const ifr = document.createElement('iframe');
-        ifr.src = (it.type === 'file') ? media_url(it.target) : it.target;
+        ifr.src = media_url(it.target);
         ifr.setAttribute('allowfullscreen', '');
         ifr.setAttribute('allow', 'fullscreen; autoplay');
         el.appendChild(ifr);
@@ -1751,17 +1745,13 @@ get_admin_html()
 
   async function apply_state() {
     state.items.forEach((it, i) => {
-      if (it.hidden || it.type === 'image') return;
+      if (it.hidden || it.type !== 'file') return;
       const ifr = document.querySelector('#blk-' + i + ' iframe');
       if (!ifr) return;
       try {
         const href = ifr.contentWindow.location.href;
-        if (href && href !== 'about:blank') {
-          if (it.type === 'file' && href.includes('/media/')) {
-            it.target = decodeURIComponent(href.split('/media/')[1]);
-          } else if (it.type === 'url' && (href.startsWith('http://') || href.startsWith('https://'))) {
-            it.target = href;
-          }
+        if (href && href !== 'about:blank' && href.includes('/media/')) {
+          it.target = decodeURIComponent(href.split('/media/')[1]);
         }
       } catch (e) {}
     });
@@ -1814,7 +1804,7 @@ get_admin_html()
       if (lib_open) render_library();
       show_status('Скрыто по таймеру');
     }
-    if (live_preview && !document.body.classList.contains('dragging') && (++prev_tick % 2 === 0)) {
+    if (!document.body.classList.contains('dragging') && (++prev_tick % 2 === 0)) {
       document.querySelectorAll('img.live-prev').forEach(img => {
         const url = '/api/preview?idx=' + img.dataset.idx + '&t=' + Date.now();
         const tmp = new Image();
@@ -2286,6 +2276,8 @@ public:
         cmd->AppendSwitch("disable-gpu-sandbox");
         cmd->AppendSwitch("ignore-certificate-errors");
         cmd->AppendSwitch("allow-running-insecure-content");
+        cmd->AppendSwitch("disable-quic");
+        cmd->AppendSwitch("no-proxy-server");
     }
 
     IMPLEMENT_REFCOUNTING(app_config);
@@ -2317,6 +2309,9 @@ public:
     std::mutex m_mtx;
     std::vector<uint8_t> m_buf;
     bool m_updated = false;
+    bool m_retry_pending = false;
+    std::string m_retry_url;
+    std::chrono::steady_clock::time_point m_next_retry{};
 
     CefRefPtr<CefBrowser> m_browser;
 
@@ -2383,6 +2378,15 @@ public:
     {
         if (!m_visible) return false;
         return px >= m_x && px < (m_x + m_w) && py >= m_y && py < (m_y + m_h);
+    }
+
+    bool take_due_retry(std::chrono::steady_clock::time_point now, std::string& out_url)
+    {
+        std::lock_guard<std::mutex> lock(m_mtx);
+        if (!m_retry_pending || m_retry_url.empty() || now < m_next_retry) return false;
+        m_retry_pending = false;
+        out_url = m_retry_url;
+        return true;
     }
 
     void update_tex(SDL_Renderer* renderer)
@@ -2458,7 +2462,12 @@ public:
 
     void OnLoadEnd(CefRefPtr<CefBrowser> b, CefRefPtr<CefFrame> frame, int status) override
     {
-        if (frame->IsMain()) {
+        if (frame && frame->IsMain()) {
+            std::string cur = frame->GetURL().ToString();
+            if (cur.rfind("data:", 0) != 0) {
+                std::lock_guard<std::mutex> lock(m_mtx);
+                m_retry_pending = false;
+            }
             b->GetHost()->WasResized();
             b->GetHost()->Invalidate(PET_VIEW);
         }
@@ -2470,15 +2479,23 @@ public:
     {
         if (errorCode == ERR_ABORTED || !frame || !frame->IsMain()) return;
         std::string url = failedUrl.ToString();
+        if (url.rfind("data:", 0) == 0) return;
         std::string err = errorText.ToString();
+        {
+            std::lock_guard<std::mutex> lock(m_mtx);
+            m_retry_url = url;
+            m_retry_pending = true;
+            m_next_retry = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+        }
         append_log(g_base_dir, "CEF LoadError [" + std::to_string(static_cast<int>(errorCode)) +
-                   " " + err + "] URL=" + url);
+                   " " + err + "] URL=" + url + " (retry in 30s)");
         std::ostringstream page;
         page << "<!DOCTYPE html><html><meta charset='utf-8'><body style='background:#1e2228;color:#f0f0f0;"
-                "font-family:Tahoma,sans-serif;padding:24px;'>"
-                "<h3 style='color:#ff6b6b;margin-top:0;'>Ошибка загрузки страницы</h3>"
+                "font-family:Tahoma,sans-serif;padding:32px;font-size:20px;line-height:1.5;'>"
+                "<h2 style='color:#ff6b6b;margin-top:0;'>Ошибка загрузки страницы</h2>"
                 "<p><b>Код:</b> " << err << " (" << static_cast<int>(errorCode) << ")</p>"
                 "<p style='word-break:break-all;'><b>URL:</b> " << url << "</p>"
+                "<p style='color:#9aa6b8;'>Повторная попытка через 30 сек…</p>"
                 "</body></html>";
         std::string raw = page.str();
         std::string enc;
@@ -2746,6 +2763,18 @@ main(int argc, char* argv[])
         append_log(base_dir, "Panels active: " + std::to_string(panels.size()));
     };
 
+    auto reload_panel_browser = [&](CefRefPtr<panel_item>& p, bool ignore_cache) {
+        if (!p->m_browser) return;
+        CefRefPtr<CefFrame> mf = p->m_browser->GetMainFrame();
+        if (mf && mf->GetURL().ToString().rfind("data:", 0) == 0) {
+            mf->LoadURL(format_cef_url(base_dir, p->m_spec.type, p->m_spec.target));
+        } else if (ignore_cache) {
+            p->m_browser->ReloadIgnoreCache();
+        } else {
+            p->m_browser->Reload();
+        }
+    };
+
     {
         std::lock_guard<std::mutex> lock(state_mtx);
         rebuild_panels(global_cfg);
@@ -2783,11 +2812,16 @@ main(int argc, char* argv[])
             std::string now_iso = current_local_iso_minute();
             for (auto& p : panels) {
                 p->m_visible = is_item_active(p->m_spec, now_iso);
+                std::string retry_url;
+                if (p->m_browser && p->take_due_retry(now_tp, retry_url)) {
+                    append_log(base_dir, "CEF Auto-Retry URL=" + retry_url);
+                    p->m_browser->GetMainFrame()->LoadURL(retry_url);
+                }
                 if (p->m_browser && p->m_spec.refresh_min > 0) {
                     auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(now_tp - p->m_last_refresh).count();
                     if (elapsed >= static_cast<long long>(p->m_spec.refresh_min) * 60) {
                         p->m_last_refresh = now_tp;
-                        p->m_browser->ReloadIgnoreCache();
+                        reload_panel_browser(p, true);
                     }
                 }
             }
@@ -2838,7 +2872,7 @@ main(int argc, char* argv[])
                     running = false;
                 } else if (sym == SDLK_F5) {
                     for (auto& p : panels) {
-                        if (p->m_browser) p->m_browser->Reload();
+                        reload_panel_browser(p, false);
                     }
                 }
             }
