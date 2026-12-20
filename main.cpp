@@ -24,11 +24,6 @@
 
 #define SDL_MAIN_HANDLED
 #include <SDL.h>
-#include <SDL_opengl.h>
-
-#ifndef GL_BGRA
-#define GL_BGRA 0x80E1
-#endif
 
 #ifdef _WIN32
 #include <winsock2.h>
@@ -79,16 +74,91 @@ struct app_settings {
     std::string background = "background.png";
     std::string auth_user = "admin";
     std::string auth_pass = "admin123";
+    bool software_render = false;
     std::vector<item_spec> items;
 };
 
 std::mutex state_mtx;
 app_settings global_cfg;
 bool reload_requested = false;
+bool prune_expired_requested = false;
 std::atomic<bool> server_running{true};
+std::atomic<bool> g_quit_requested{false};
+std::atomic<sock_t> g_srv_sock{INVALID_SOCK};
 
 std::mutex auth_mtx;
 std::set<std::string> active_sessions;
+std::string g_base_dir;
+
+struct preview_frame {
+    int w = 0;
+    int h = 0;
+    std::vector<uint8_t> bgra;
+};
+std::mutex preview_mtx;
+std::vector<preview_frame> g_previews;
+
+std::string
+encode_bgra_to_bmp(const preview_frame& pf)
+{
+    if (pf.w <= 0 || pf.h <= 0 || pf.bgra.size() < static_cast<size_t>(pf.w) * pf.h * 4) return "";
+    int w = pf.w, h = pf.h;
+    int row_stride = (w * 3 + 3) & ~3;
+    uint32_t img_size = static_cast<uint32_t>(row_stride) * static_cast<uint32_t>(h);
+    uint32_t file_size = 54u + img_size;
+    std::string out(file_size, '\0');
+    auto put32 = [&](size_t off, uint32_t v) {
+        out[off + 0] = static_cast<char>(v & 0xFF);
+        out[off + 1] = static_cast<char>((v >> 8) & 0xFF);
+        out[off + 2] = static_cast<char>((v >> 16) & 0xFF);
+        out[off + 3] = static_cast<char>((v >> 24) & 0xFF);
+    };
+    out[0] = 'B'; out[1] = 'M';
+    put32(2, file_size);
+    put32(10, 54);
+    put32(14, 40);
+    put32(18, static_cast<uint32_t>(w));
+    put32(22, static_cast<uint32_t>(-h));
+    out[26] = 1; out[28] = 24;
+    put32(34, img_size);
+    for (int y = 0; y < h; ++y) {
+        const uint8_t* srow = pf.bgra.data() + static_cast<size_t>(y) * w * 4;
+        char* drow = &out[54 + static_cast<size_t>(y) * row_stride];
+        for (int x = 0; x < w; ++x) {
+            drow[x * 3 + 0] = static_cast<char>(srow[x * 4 + 0]);
+            drow[x * 3 + 1] = static_cast<char>(srow[x * 4 + 1]);
+            drow[x * 3 + 2] = static_cast<char>(srow[x * 4 + 2]);
+        }
+    }
+    return out;
+}
+
+std::string
+current_local_iso_minute()
+{
+    std::time_t now = std::time(nullptr);
+    std::tm tm_buf{};
+#ifdef _WIN32
+    localtime_s(&tm_buf, &now);
+#else
+    localtime_r(&now, &tm_buf);
+#endif
+    char buf[32];
+    std::snprintf(buf, sizeof(buf), "%04d-%02d-%02dT%02d:%02d",
+                  tm_buf.tm_year + 1900, tm_buf.tm_mon + 1, tm_buf.tm_mday,
+                  tm_buf.tm_hour, tm_buf.tm_min);
+    return std::string(buf);
+}
+
+void
+append_log(const std::string& base_dir, const std::string& msg)
+{
+    std::ofstream out(base_dir + "startup.log", std::ios::app);
+    if (out.is_open()) {
+        out << "[" << current_local_iso_minute() << "] " << msg << "\n";
+        out.flush();
+    }
+}
 
 bool
 ends_with_icase(const std::string& str, const std::string& suf)
@@ -150,23 +220,6 @@ is_request_authed(const std::string& hdrs)
     if (sid.empty()) return false;
     std::lock_guard<std::mutex> lock(auth_mtx);
     return active_sessions.count(sid) > 0;
-}
-
-std::string
-current_local_iso_minute()
-{
-    std::time_t now = std::time(nullptr);
-    std::tm tm_buf{};
-#ifdef _WIN32
-    localtime_s(&tm_buf, &now);
-#else
-    localtime_r(&now, &tm_buf);
-#endif
-    char buf[32];
-    std::snprintf(buf, sizeof(buf), "%04d-%02d-%02dT%02d:%02d",
-                  tm_buf.tm_year + 1900, tm_buf.tm_mon + 1, tm_buf.tm_mday,
-                  tm_buf.tm_hour, tm_buf.tm_min);
-    return std::string(buf);
 }
 
 bool
@@ -354,7 +407,8 @@ save_config(const std::string& base_dir, const app_settings& cfg)
         << "height=" << cfg.height << "\n"
         << "background=" << cfg.background << "\n"
         << "auth_user=" << cfg.auth_user << "\n"
-        << "auth_pass=" << cfg.auth_pass << "\n";
+        << "auth_pass=" << cfg.auth_pass << "\n"
+        << "software_render=" << (cfg.software_render ? 1 : 0) << "\n";
     for (const auto& it : cfg.items) {
         out << "item=" << it.type << "|" << it.x << "|" << it.y << "|"
             << it.w << "|" << it.h << "|" << it.target << "|"
@@ -378,7 +432,7 @@ sweep_expired_locked(const std::string& base_dir)
     }
     if (changed) {
         save_config(base_dir, global_cfg);
-        reload_requested = true;
+        prune_expired_requested = true;
     }
     return changed;
 }
@@ -420,6 +474,7 @@ load_config(const std::string& base_dir)
         else if (key == "background") cfg.background = val;
         else if (key == "auth_user") cfg.auth_user = val;
         else if (key == "auth_pass") cfg.auth_pass = val;
+        else if (key == "software_render") cfg.software_render = (std::atoi(val.c_str()) != 0);
         else if (key == "item") {
             std::vector<std::string> parts;
             size_t start = 0;
@@ -538,10 +593,9 @@ std::string
 get_admin_html()
 {
     std::string html;
-    html.reserve(34000);
+    html.reserve(38000);
 
-    html += R"html(
-<!DOCTYPE html>
+    html += R"html(<!DOCTYPE html>
 <html lang="ru">
 <head>
 <meta charset="utf-8">
@@ -584,12 +638,19 @@ get_admin_html()
   .authed .auth-only { display: inline-block; }
   .editing .edit-only { display: inline-block; }
   #status { font-size: 12px; color: #7cd992; margin-right: 4px; }
+)html";
 
+    html += R"html(
   .blk { position: absolute; overflow: hidden; }
   .blk.sched-off { opacity: 0.35; }
   body:not(.editing) .blk.sched-off { display: none; }
   .blk iframe, .blk img {
     width: 100%; height: 100%; border: 0; display: block; object-fit: fill;
+  }
+  .prev-ph {
+    position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
+    padding: 12px; text-align: center; background: #1a1e24; color: #9aa6b8;
+    font-family: Consolas, monospace; font-size: 12px; word-break: break-all;
   }
   body.dragging iframe { pointer-events: none; }
   .blk .overlay {
@@ -624,17 +685,17 @@ get_admin_html()
     border: 2px dashed #4f647d; border-radius: 5px; padding: 10px; text-align: center;
     background: #14181f; color: #b8c6d8; font-size: 12px; cursor: pointer;
   }
-  .drop-zone:hover, .drop-zone.over {
-    border-color: #f0b429; background: #1e2530; color: #fff;
-  }
+  .drop-zone:hover, .drop-zone.over { border-color: #f0b429; background: #1e2530; color: #fff; }
   .lib-hint { font-size: 11px; color: #8f99a8; }
   .lib-list {
     display: flex; flex-direction: column; gap: 7px;
     flex: 1; overflow-y: auto; padding-right: 2px;
   }
-  .lib-row {
 )html";
-    html += R"html(    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+
+    html += R"html(
+  .lib-row {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
     background: #14171c; border: 1px solid #323842; border-radius: 4px; padding: 7px 8px;
   }
   .lib-row.draggable { cursor: grab; }
@@ -671,7 +732,9 @@ get_admin_html()
   }
   #drag-ghost.active { display: flex; }
   #drag-ghost img { width: 38px; height: 28px; object-fit: cover; border-radius: 2px; }
+)html";
 
+    html += R"html(
   .modal-bg {
     display: none; position: fixed; inset: 0; z-index: 200;
     background: rgba(0, 0, 0, 0.65); align-items: center; justify-content: center;
@@ -716,8 +779,7 @@ get_admin_html()
   .cal-grid { display: grid; grid-template-columns: repeat(7, 1fr); gap: 3px; text-align: center; }
   .cal-dow { font-size: 11px; color: #8d97a6; padding: 4px 0; }
   .cal-day {
-)html";
-    html += R"html(    padding: 6px 0; border-radius: 3px; cursor: pointer; font-size: 12px;
+    padding: 6px 0; border-radius: 3px; cursor: pointer; font-size: 12px;
     background: #252a33; border: 1px solid transparent; color: #e4e4e4;
   }
   .cal-day:hover { background: #363e4b; border-color: #5a6678; }
@@ -736,21 +798,18 @@ get_admin_html()
     <button class="edit-only" onclick="toggle_library()">Библиотека<span id="lib-cnt"></span></button>
     <button class="edit-only" onclick="open_screen_modal()">Фон / Экран</button>
     <button id="save-btn" class="primary edit-only" onclick="apply_state()">Сохранить</button>
+    <button id="preview-btn" onclick="toggle_preview_mode()" title="Показ сайтов: живой снимок с экрана панели или iframe">Вид: С экрана</button>
     <button id="toggle-btn" class="warn" onclick="on_edit_click()">Редактировать</button>
     <button class="danger auth-only" onclick="reboot_pc()">Перезагрузить ПК</button>
     <button class="auth-only" onclick="do_logout()">Выйти</button>
   </div>
-
   <input type="file" id="global-upload" multiple accept="image/*,.html,.htm" style="display:none">
-
   <div id="lib-drawer"></div>
   <div id="drag-ghost"></div>
   <div id="stage"></div>
-
   <div id="modal-bg" class="modal-bg" onclick="if(event.target===this) close_modal()">
     <div class="modal" id="modal-box"></div>
   </div>
-
   <div id="cal-bg" onclick="if(event.target===this) close_calendar()">
     <div class="cal-box" id="cal-box"></div>
   </div>
@@ -765,6 +824,8 @@ get_admin_html()
   let lib_open = false;
   let lib_tab = 'files';
   let has_unsaved = false;
+  let live_preview = true;
+  let prev_tick = 0;
 
   const MONTHS_RU = [
     'Январь','Февраль','Март','Апрель','Май','Июнь',
@@ -773,6 +834,13 @@ get_admin_html()
 
   function sx() { return window.innerWidth / state.width; }
   function sy() { return window.innerHeight / state.height; }
+
+  function toggle_preview_mode() {
+    live_preview = !live_preview;
+    const btn = document.getElementById('preview-btn');
+    if (btn) btn.textContent = live_preview ? 'Вид: С экрана' : 'Вид: Iframe';
+    render_stage();
+  }
 
   function set_dirty(flag) {
     has_unsaved = !!flag;
@@ -846,7 +914,9 @@ get_admin_html()
       close_modal();
     }
   }
+)html";
 
+    html += R"html(
   async function check_auth() {
     const r = await fetch('/api/auth');
     if (r.ok) {
@@ -857,17 +927,11 @@ get_admin_html()
   }
 
   function on_edit_click() {
-    if (!is_authed) {
-      open_login_modal();
-      return;
-    }
+    if (!is_authed) { open_login_modal(); return; }
     edit_mode = !edit_mode;
     document.body.classList.toggle('editing', edit_mode);
     document.getElementById('toggle-btn').textContent = edit_mode ? 'Готово' : 'Редактировать';
-    if (!edit_mode) {
-      close_library();
-      close_modal();
-    }
+    if (!edit_mode) { close_library(); close_modal(); }
   }
 
   function open_login_modal() {
@@ -878,8 +942,7 @@ get_admin_html()
         <button onclick="close_modal()">✕</button>
       </div>
       <form onsubmit="event.preventDefault();submit_login();" style="display:flex;flex-direction:column;gap:10px;">
-)html";
-    html += R"html(        <div class="row"><label>Логин:</label><input type="text" id="l-user" value="admin" autocomplete="username"></div>
+        <div class="row"><label>Логин:</label><input type="text" id="l-user" value="admin" autocomplete="username"></div>
         <div class="row"><label>Пароль:</label><input type="password" id="l-pass" autocomplete="current-password"></div>
         <div class="err" id="l-err"></div>
         <div class="modal-foot">
@@ -929,10 +992,7 @@ get_admin_html()
   async function fetch_server_files() {
     const r = await fetch('/api/files');
     if (r.status === 401) { is_authed = false; sync_auth_ui(); return []; }
-    if (r.ok) {
-      server_files = await r.json();
-      return server_files;
-    }
+    if (r.ok) { server_files = await r.json(); return server_files; }
     return [];
   }
 
@@ -949,26 +1009,22 @@ get_admin_html()
 
   function get_image_dims(rel_path, known_w, known_h) {
     return new Promise((resolve) => {
-      if (known_w > 0 && known_h > 0) {
-        resolve(fit_natural_size(known_w, known_h));
-        return;
-      }
+      if (known_w > 0 && known_h > 0) { resolve(fit_natural_size(known_w, known_h)); return; }
       const img = new Image();
       img.onload = () => resolve(fit_natural_size(img.naturalWidth, img.naturalHeight));
       img.onerror = () => resolve({ w: 420, h: 300 });
       img.src = media_url(rel_path);
     });
   }
+)html";
 
+    html += R"html(
   async function upload_single_file(file) {
     const r = await fetch('/api/upload?name=' + encodeURIComponent(file.name), {
       method: 'POST', body: file
     });
     if (r.status === 401) { is_authed = false; sync_auth_ui(); open_login_modal(); return null; }
-    if (r.ok) {
-      const data = await r.json();
-      return data.path;
-    }
+    if (r.ok) { const data = await r.json(); return data.path; }
     return null;
   }
 
@@ -995,13 +1051,10 @@ get_admin_html()
     inp.click();
   }
 
-  document.getElementById('global-upload').onchange = (e) => {
-    upload_to_library(e.target.files);
-  };
+  document.getElementById('global-upload').onchange = (e) => upload_to_library(e.target.files);
 
   function add_item(type) {
-)html";
-    html += R"html(    const def = type === 'url' ? 'https://example.com' : (type === 'file' ? 'demo_local.html' : 'background.png');
+    const def = type === 'url' ? 'https://example.com' : (type === 'file' ? 'demo_local.html' : 'background.png');
     const max_z = state.items.reduce((m, x) => Math.max(m, x.z || 0), 0);
     state.items.push({
       type, x: 60, y: 60, w: 420, h: 300, target: def,
@@ -1016,8 +1069,7 @@ get_admin_html()
   async function delete_file_api(rel_path) {
     if (!rel_path || !rel_path.startsWith('uploads/')) return;
     const r = await fetch('/api/delete_file', {
-      method: 'POST',
-      body: 'path=' + encodeURIComponent(rel_path)
+      method: 'POST', body: 'path=' + encodeURIComponent(rel_path)
     });
     if (r.status === 401) { is_authed = false; sync_auth_ui(); open_login_modal(); }
   }
@@ -1090,6 +1142,19 @@ get_admin_html()
         const img = document.createElement('img');
         img.src = media_url(it.target);
         el.appendChild(img);
+      } else if (it.type === 'url' && live_preview) {
+        const ph = document.createElement('div');
+        ph.className = 'prev-ph';
+        ph.textContent = has_unsaved ? ('Нажмите «Сохранить» для превью: ' + it.target) : ('Загрузка с экрана: ' + it.target);
+        el.appendChild(ph);
+        const img = document.createElement('img');
+        img.className = 'live-prev';
+        img.dataset.idx = String(i);
+        img.alt = it.target;
+        img.style.opacity = '0';
+        img.onload = () => { img.style.opacity = '1'; ph.style.display = 'none'; };
+        img.src = '/api/preview?idx=' + i + '&t=' + Date.now();
+        el.appendChild(img);
       } else {
         const ifr = document.createElement('iframe');
         ifr.src = (it.type === 'file') ? media_url(it.target) : it.target;
@@ -1111,10 +1176,7 @@ get_admin_html()
 
         window.onmousemove = (me) => {
           if (!dragging && Math.abs(me.clientX - startX) < 3 && Math.abs(me.clientY - startY) < 3) return;
-          if (!dragging) {
-            dragging = true;
-            document.body.classList.add('dragging');
-          }
+          if (!dragging) { dragging = true; document.body.classList.add('dragging'); }
           const dx = Math.round((me.clientX - startX) / sx());
           const dy = Math.round((me.clientY - startY) / sy());
           if (is_rsz) {
@@ -1135,11 +1197,7 @@ get_admin_html()
       };
 
       ov.onmousedown = (e) => start_drag(e, false);
-      ov.ondblclick = (e) => {
-        if (!edit_mode) return;
-        e.stopPropagation();
-        open_item_modal(i);
-      };
+      ov.ondblclick = (e) => { if (!edit_mode) return; e.stopPropagation(); open_item_modal(i); };
 
       const rsz = document.createElement('div');
       rsz.className = 'rsz';
@@ -1150,13 +1208,12 @@ get_admin_html()
       st.appendChild(el);
     });
   }
+)html";
 
+    html += R"html(
   async function toggle_library() {
-    if (lib_open) {
-      close_library();
-    } else {
-      await open_library(lib_tab);
-    }
+    if (lib_open) close_library();
+    else await open_library(lib_tab);
   }
 
   async function open_library(tab) {
@@ -1173,8 +1230,7 @@ get_admin_html()
   }
 
   function start_lib_drag(e, mode, payload) {
-)html";
-    html += R"html(    if (!edit_mode || e.button !== 0) return;
+    if (!edit_mode || e.button !== 0) return;
     if (e.target.closest('button')) return;
     e.preventDefault();
 
@@ -1224,8 +1280,7 @@ get_admin_html()
         let w = 420, h = 300;
         if (f.kind === 'image') {
           const d = await get_image_dims(f.path, f.w, f.h);
-          w = d.w;
-          h = d.h;
+          w = d.w; h = d.h;
         }
         const x = Math.max(0, Math.min(state.width - w, Math.round(dropX - w / 2)));
         const y = Math.max(0, Math.min(state.height - h, Math.round(dropY - h / 2)));
@@ -1243,10 +1298,7 @@ get_admin_html()
         const it = state.items[payload];
         if (!it) return;
         it.hidden = false;
-        if (is_expired(it)) {
-          it.schedule_mode = 'always';
-          it.end_dt = '';
-        }
+        if (is_expired(it)) { it.schedule_mode = 'always'; it.end_dt = ''; }
         it.z = max_z + 1;
         it.x = Math.max(0, Math.min(state.width - it.w, Math.round(dropX - it.w / 2)));
         it.y = Math.max(0, Math.min(state.height - it.h, Math.round(dropY - it.h / 2)));
@@ -1257,21 +1309,20 @@ get_admin_html()
       }
     };
   }
+)html";
 
+    html += R"html(
   function render_library() {
     const drawer = document.getElementById('lib-drawer');
     const hidden_entries = [];
-    state.items.forEach((it, idx) => {
-      if (it.hidden) hidden_entries.push({ it, idx });
-    });
+    state.items.forEach((it, idx) => { if (it.hidden) hidden_entries.push({ it, idx }); });
 
     let body_html = '';
     if (lib_tab === 'files') {
       const rows = server_files.length === 0
         ? '<div class="empty-note">Загрузите HTML или изображения выше, затем перетащите их на экран.</div>'
         : server_files.map((f, fidx) => {
-)html";
-    html += R"html(            const on_screen = state.items.some(x => !x.hidden && x.target === f.path);
+            const on_screen = state.items.some(x => !x.hidden && x.target === f.path);
             const in_hidden = state.items.some(x => x.hidden && x.target === f.path);
             const st_badge = on_screen
               ? '<span class="badge ok">На экране</span>'
@@ -1294,8 +1345,7 @@ get_admin_html()
                 <div class="lib-acts">
                   <button class="danger sm" onclick="delete_server_file_now('${ep}')" title="Удалить файл с сервера">✕</button>
                 </div>
-              </div>
-            `;
+              </div>`;
           }).join('');
 
       body_html = `
@@ -1304,23 +1354,19 @@ get_admin_html()
           <span style="font-size:11px;color:#8996a8;">или перетащите файлы с ПК сюда</span>
         </div>
         <div class="lib-hint">Перетащите файл мышкой из списка на экран:</div>
-        <div class="lib-list">${rows}</div>
-      `;
+        <div class="lib-list">${rows}</div>`;
     } else {
       const rows = hidden_entries.length === 0
         ? '<div class="empty-note">Скрытых и завершённых по времени элементов пока нет.</div>'
         : hidden_entries.map(({ it, idx }) => {
             const exp = is_expired(it);
-            const status_badge = exp
-              ? '<span class="badge exp">Истёк срок</span>'
-              : '<span class="badge hid">Скрыт</span>';
+            const status_badge = exp ? '<span class="badge exp">Истёк срок</span>' : '<span class="badge hid">Скрыт</span>';
             const type_lbl = it.type === 'url' ? 'URL' : (it.type === 'file' ? 'HTML' : 'IMG');
             const thumb = it.type === 'image'
               ? `<img class="lib-thumb" src="${media_url(it.target)}" alt="">`
               : `<div class="lib-thumb">${it.type === 'url' ? '🌐' : '📄'}</div>`;
             const sched = it.schedule_mode === 'range'
-              ? `<span>${fmt_dt_ru(it.start_dt) || '…'} — ${fmt_dt_ru(it.end_dt) || '…'}</span>`
-              : '';
+              ? `<span>${fmt_dt_ru(it.start_dt) || '…'} — ${fmt_dt_ru(it.end_dt) || '…'}</span>` : '';
             return `
               <div class="lib-row draggable" onmousedown="start_lib_drag(event,'hidden',${idx})" title="Перетащите обратно на экран">
                 <div class="lib-info">
@@ -1334,39 +1380,29 @@ get_admin_html()
                   <button class="sm" onclick="open_item_modal(${idx})" title="Настройки">⚙</button>
                   <button class="danger sm" onclick="delete_hidden_item(${idx})" title="Удалить элемент">✕</button>
                 </div>
-              </div>
-            `;
-)html";
-    html += R"html(          }).join('');
+              </div>`;
+          }).join('');
 
       body_html = `
         <div class="lib-hint">Перетащите скрытый элемент мышкой обратно на экран:</div>
-        <div class="lib-list">${rows}</div>
-      `;
+        <div class="lib-list">${rows}</div>`;
     }
 
     drawer.innerHTML = `
-      <div class="drawer-hdr">
-        <span>Библиотека</span>
-        <button class="sm" onclick="close_library()">✕</button>
-      </div>
+      <div class="drawer-hdr"><span>Библиотека</span><button class="sm" onclick="close_library()">✕</button></div>
       <div class="tabs">
         <button class="tab-btn${lib_tab==='files'?' active':''}" onclick="open_library('files')">Файлы (${server_files.length})</button>
         <button class="tab-btn${lib_tab==='hidden'?' active':''}" onclick="open_library('hidden')">Скрытые (${hidden_entries.length})</button>
       </div>
-      ${body_html}
-    `;
+      ${body_html}`;
 
     const dz = document.getElementById('lib-drop-zone');
     if (dz) {
       dz.ondragover = (e) => { e.preventDefault(); dz.classList.add('over'); };
       dz.ondragleave = () => dz.classList.remove('over');
       dz.ondrop = (e) => {
-        e.preventDefault();
-        dz.classList.remove('over');
-        if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length > 0) {
-          upload_to_library(e.dataTransfer.files);
-        }
+        e.preventDefault(); dz.classList.remove('over');
+        if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length > 0) upload_to_library(e.dataTransfer.files);
       };
     }
   }
@@ -1406,26 +1442,18 @@ get_admin_html()
     let d = new Date();
     const m = (iso_val || '').match(/^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})/);
     if (m) {
-      cal_state.year = +m[1];
-      cal_state.month = +m[2] - 1;
-      cal_state.day = +m[3];
-      cal_state.hour = +m[4];
-      cal_state.minute = +m[5];
+      cal_state.year = +m[1]; cal_state.month = +m[2] - 1; cal_state.day = +m[3];
+      cal_state.hour = +m[4]; cal_state.minute = +m[5];
     } else {
-      cal_state.year = d.getFullYear();
-      cal_state.month = d.getMonth();
-      cal_state.day = d.getDate();
-      cal_state.hour = d.getHours();
-      cal_state.minute = d.getMinutes();
+      cal_state.year = d.getFullYear(); cal_state.month = d.getMonth(); cal_state.day = d.getDate();
+      cal_state.hour = d.getHours(); cal_state.minute = d.getMinutes();
     }
     cal_state.on_pick = on_pick;
     render_calendar();
     document.getElementById('cal-bg').classList.add('open');
   }
 
-  function close_calendar() {
-    document.getElementById('cal-bg').classList.remove('open');
-  }
+  function close_calendar() { document.getElementById('cal-bg').classList.remove('open'); }
 
   function cal_shift_month(delta) {
     cal_state.month += delta;
@@ -1436,10 +1464,7 @@ get_admin_html()
     render_calendar();
   }
 
-  function cal_select_day(d) {
-    cal_state.day = d;
-    render_calendar();
-  }
+  function cal_select_day(d) { cal_state.day = d; render_calendar(); }
 
   function cal_apply() {
     const p = (n) => String(n).padStart(2, '0');
@@ -1450,15 +1475,8 @@ get_admin_html()
     close_calendar();
   }
 
-  function cal_now() {
-    if (cal_state.on_pick) cal_state.on_pick(now_iso_minute());
-    close_calendar();
-  }
-
-  function cal_clear() {
-    if (cal_state.on_pick) cal_state.on_pick('');
-    close_calendar();
-  }
+  function cal_now() { if (cal_state.on_pick) cal_state.on_pick(now_iso_minute()); close_calendar(); }
+  function cal_clear() { if (cal_state.on_pick) cal_state.on_pick(''); close_calendar(); }
 
   function render_calendar() {
     const box = document.getElementById('cal-box');
@@ -1487,8 +1505,7 @@ get_admin_html()
     box.innerHTML = `
       <div class="cal-top">
         <button type="button" onclick="cal_shift_month(-1)">‹</button>
-)html";
-    html += R"html(        <span>${MONTHS_RU[cal_state.month]} ${cal_state.year}</span>
+        <span>${MONTHS_RU[cal_state.month]} ${cal_state.year}</span>
         <button type="button" onclick="cal_shift_month(1)">›</button>
       </div>
       <div class="cal-grid">${cells}</div>
@@ -1502,10 +1519,11 @@ get_admin_html()
         <button type="button" onclick="cal_clear()">Очистить</button>
         <button type="button" onclick="cal_now()">Сейчас</button>
         <button type="button" class="primary" onclick="cal_apply()">Выбрать</button>
-      </div>
-    `;
+      </div>`;
   }
+)html";
 
+    html += R"html(
   function read_modal_into_item(i) {
     const it = state.items[i];
     if (!it) return;
@@ -1527,10 +1545,7 @@ get_admin_html()
     const it = state.items[i];
     if (it && force_show) {
       it.hidden = false;
-      if (is_expired(it)) {
-        it.schedule_mode = 'always';
-        it.end_dt = '';
-      }
+      if (is_expired(it)) { it.schedule_mode = 'always'; it.end_dt = ''; }
     }
     close_modal();
     render_stage();
@@ -1584,8 +1599,7 @@ get_admin_html()
         <label>Обновлять (мин):</label>
         <input type="number" min="0" id="m-refresh" title="0 — выключено">
       </div>
-)html";
-    html += R"html(      <div class="row"><label>Показ:</label>
+      <div class="row"><label>Показ:</label>
         <select id="m-sched">
           <option value="always">Всегда</option>
           <option value="range">По расписанию</option>
@@ -1621,9 +1635,10 @@ get_admin_html()
           ? `<button class="warn" onclick="save_modal_item(${i}, true)">На экран</button>`
           : `<button class="warn" onclick="hide_item(${i})">Скрыть</button>`}
         <button class="primary" onclick="save_modal_item(${i}, false)">Применить</button>
-      </div>
-    `;
+      </div>`;
+)html";
 
+    html += R"html(
     document.getElementById('m-type').value = it.type;
     document.getElementById('m-target').value = it.target;
     document.getElementById('m-refresh').value = it.refresh_min || 0;
@@ -1641,18 +1656,14 @@ get_admin_html()
     document.getElementById('modal-bg').classList.add('open');
 
     document.getElementById('m-type').onchange = (e) => {
-      it.type = e.target.value;
-      render_stage();
-      set_dirty(true);
-      open_item_modal(i);
+      it.type = e.target.value; render_stage(); set_dirty(true); open_item_modal(i);
     };
     document.getElementById('m-target').oninput = (e) => { it.target = e.target.value; set_dirty(true); };
     document.getElementById('m-refresh').oninput = (e) => { it.refresh_min = Math.max(0, +e.target.value || 0); set_dirty(true); };
     document.getElementById('m-sched').onchange = (e) => {
       it.schedule_mode = e.target.value;
       document.getElementById('m-sched-box').style.display = it.schedule_mode === 'range' ? 'flex' : 'none';
-      update_block_geom(i);
-      set_dirty(true);
+      update_block_geom(i); set_dirty(true);
     };
 
     const pick = document.getElementById('m-lib-pick');
@@ -1661,8 +1672,7 @@ get_admin_html()
       files.filter(f => (it.type === 'image' ? f.kind === 'image' : f.kind === 'file')).forEach(f => {
         const opt = document.createElement('option');
         opt.value = f.path;
-)html";
-    html += R"html(        const dims = (f.kind === 'image' && f.w > 0 && f.h > 0) ? `, ${f.w}×${f.h}` : '';
+        const dims = (f.kind === 'image' && f.w > 0 && f.h > 0) ? `, ${f.w}×${f.h}` : '';
         opt.textContent = `${f.name} (${fmt_size(f.size)}${dims})`;
         if (it.target === f.path) opt.selected = true;
         pick.appendChild(opt);
@@ -1674,13 +1684,11 @@ get_admin_html()
         if (it.type === 'image') {
           const f = files.find(x => x.path === e.target.value);
           const d = await get_image_dims(e.target.value, f ? f.w : 0, f ? f.h : 0);
-          it.w = d.w;
-          it.h = d.h;
+          it.w = d.w; it.h = d.h;
           document.getElementById('m-w').value = it.w;
           document.getElementById('m-h').value = it.h;
         }
-        render_stage();
-        set_dirty(true);
+        render_stage(); set_dirty(true);
       };
     }
 
@@ -1689,12 +1697,12 @@ get_admin_html()
     document.getElementById('m-w').oninput = (e) => { it.w = Math.max(16, +e.target.value); update_block_geom(i); set_dirty(true); };
     document.getElementById('m-h').oninput = (e) => { it.h = Math.max(16, +e.target.value); update_block_geom(i); set_dirty(true); };
     document.getElementById('m-z').oninput = (e) => {
-      it.z = parseInt(e.target.value || '0', 10) || 0;
-      update_block_geom(i);
-      set_dirty(true);
+      it.z = parseInt(e.target.value || '0', 10) || 0; update_block_geom(i); set_dirty(true);
     };
   }
+)html";
 
+    html += R"html(
   function open_screen_modal() {
     const box = document.getElementById('modal-box');
     box.innerHTML = `
@@ -1702,12 +1710,8 @@ get_admin_html()
         <span>Настройки экрана и фона</span>
         <button onclick="close_modal()">✕</button>
       </div>
-      <div class="row"><label>Фон:</label>
-        <input type="text" id="m-bg">
-      </div>
-      <div class="row"><label>Загрузить:</label>
-        <input type="file" id="m-up-bg" accept="image/*">
-      </div>
+      <div class="row"><label>Фон:</label><input type="text" id="m-bg"></div>
+      <div class="row"><label>Загрузить:</label><input type="file" id="m-up-bg" accept="image/*"></div>
       <div class="row"><label>Сетка:</label>
         W:<input class="num" type="number" id="m-sw">
         H:<input class="num" type="number" id="m-sh">
@@ -1715,8 +1719,7 @@ get_admin_html()
       <div class="modal-foot">
         <span></span>
         <button class="primary" onclick="close_modal();render_stage();set_dirty(true);show_status('Применено (нажмите «Сохранить»)');">Применить</button>
-      </div>
-    `;
+      </div>`;
     document.getElementById('m-bg').value = state.background;
     document.getElementById('m-sw').value = state.width;
     document.getElementById('m-sh').value = state.height;
@@ -1749,8 +1752,7 @@ get_admin_html()
       const ifr = document.querySelector('#blk-' + i + ' iframe');
       if (!ifr) return;
       try {
-)html";
-    html += R"html(        const href = ifr.contentWindow.location.href;
+        const href = ifr.contentWindow.location.href;
         if (href && href !== 'about:blank') {
           if (it.type === 'file' && href.includes('/media/')) {
             it.target = decodeURIComponent(href.split('/media/')[1]);
@@ -1779,12 +1781,7 @@ get_admin_html()
       ].join('|'));
     });
     const r = await fetch('/api/apply', { method: 'POST', body: lines.join('\n') });
-    if (r.status === 401) {
-      is_authed = false;
-      sync_auth_ui();
-      open_login_modal();
-      return;
-    }
+    if (r.status === 401) { is_authed = false; sync_auth_ui(); open_login_modal(); return; }
     if (r.ok) {
       set_dirty(false);
       show_status('Сохранено!');
@@ -1798,12 +1795,7 @@ get_admin_html()
   async function reboot_pc() {
     if (!confirm('Точно перезагрузить компьютер, на котором запущена панель?')) return;
     const r = await fetch('/api/reboot', { method: 'POST' });
-    if (r.status === 401) {
-      is_authed = false;
-      sync_auth_ui();
-      open_login_modal();
-      return;
-    }
+    if (r.status === 401) { is_authed = false; sync_auth_ui(); open_login_modal(); return; }
     show_status('Команда перезагрузки отправлена...');
   }
 
@@ -1811,18 +1803,28 @@ get_admin_html()
   setInterval(() => {
     let expired_any = false;
     state.items.forEach((it, i) => {
-      if (!it.hidden && is_expired(it)) {
-        it.hidden = true;
-        expired_any = true;
-      } else if (!it.hidden) {
-        update_block_geom(i);
-      }
+      if (!it.hidden && is_expired(it)) { it.hidden = true; expired_any = true; }
+      else if (!it.hidden) { update_block_geom(i); }
     });
     if (expired_any) {
       render_stage();
       if (lib_open) render_library();
+      show_status('Скрыто по таймеру');
     }
-  }, 10000);
+    if (live_preview && !document.body.classList.contains('dragging') && (++prev_tick % 2 === 0)) {
+      document.querySelectorAll('img.live-prev').forEach(img => {
+        const url = '/api/preview?idx=' + img.dataset.idx + '&t=' + Date.now();
+        const tmp = new Image();
+        tmp.onload = () => {
+          img.src = url;
+          img.style.opacity = '1';
+          const ph = img.previousElementSibling;
+          if (ph && ph.classList.contains('prev-ph')) ph.style.display = 'none';
+        };
+        tmp.src = url;
+      });
+    }
+  }, 1000);
 
   check_auth();
   load_state();
@@ -1843,10 +1845,17 @@ http_server_loop(int port, std::string base_dir)
 #endif
 
     sock_t srv = socket(AF_INET, SOCK_STREAM, 0);
-    if (srv == INVALID_SOCK) return;
+    if (srv == INVALID_SOCK) {
+        append_log(base_dir, "HTTP error: socket() failed");
+        return;
+    }
 
     int opt = 1;
+#ifdef _WIN32
+    setsockopt(srv, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char*>(&opt), sizeof(opt));
+#else
     setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&opt), sizeof(opt));
+#endif
 
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
@@ -1854,10 +1863,13 @@ http_server_loop(int port, std::string base_dir)
     addr.sin_port = htons(static_cast<uint16_t>(port));
 
     if (bind(srv, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0) {
+        append_log(base_dir, "HTTP error: bind() failed on port " + std::to_string(port));
         CLOSE_SOCK(srv);
         return;
     }
     listen(srv, 16);
+    g_srv_sock.store(srv);
+    append_log(base_dir, "HTTP listening on port " + std::to_string(port));
 
     while (server_running) {
         sock_t cli = accept(srv, nullptr, nullptr);
@@ -1939,6 +1951,29 @@ http_server_loop(int port, std::string base_dir)
             extra_headers = "Set-Cookie: sid=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax\r\n";
             ctype = "application/json; charset=utf-8";
             body = "{\"ok\":true}";
+        } else if (req.rfind("GET /api/preview", 0) == 0) {
+            size_t line_end = req.find("\r\n");
+            std::string fl = req.substr(0, line_end);
+            int idx = -1;
+            size_t ipos = fl.find("idx=");
+            if (ipos != std::string::npos) idx = std::atoi(fl.c_str() + ipos + 4);
+            preview_frame pf;
+            bool found = false;
+            {
+                std::lock_guard<std::mutex> lock(preview_mtx);
+                if (idx >= 0 && static_cast<size_t>(idx) < g_previews.size() && !g_previews[idx].bgra.empty()) {
+                    pf = g_previews[idx];
+                    found = true;
+                }
+            }
+            if (found) {
+                body = encode_bgra_to_bmp(pf);
+                ctype = "image/bmp";
+                extra_headers = "Cache-Control: no-store\r\n";
+            } else {
+                status = "404 Not Found";
+                body = "No preview";
+            }
         } else if (req.rfind("GET /api/state", 0) == 0) {
             ctype = "application/json; charset=utf-8";
             std::lock_guard<std::mutex> lock(state_mtx);
@@ -2034,6 +2069,7 @@ http_server_loop(int port, std::string base_dir)
                     next_cfg.background = global_cfg.background;
                     next_cfg.auth_user = global_cfg.auth_user;
                     next_cfg.auth_pass = global_cfg.auth_pass;
+                    next_cfg.software_render = global_cfg.software_render;
                 }
 
                 while (std::getline(ss, line)) {
@@ -2123,29 +2159,82 @@ http_server_loop(int port, std::string base_dir)
         CLOSE_SOCK(cli);
     }
 
-    CLOSE_SOCK(srv);
+    sock_t old_srv = g_srv_sock.exchange(INVALID_SOCK);
+    if (old_srv != INVALID_SOCK) CLOSE_SOCK(old_srv);
 }
 
-GLuint
-load_image_texture(const std::string& full_path)
+void
+rgba_to_bgra(unsigned char* data, size_t pixel_count)
+{
+    for (size_t i = 0; i < pixel_count; ++i) {
+        std::swap(data[i * 4 + 0], data[i * 4 + 2]);
+    }
+}
+
+SDL_Texture*
+create_bgra_texture(SDL_Renderer* renderer, const unsigned char* bgra, int w, int h, bool streaming)
+{
+    if (!renderer || w <= 0 || h <= 0) return nullptr;
+    SDL_Texture* tex = SDL_CreateTexture(
+        renderer,
+        SDL_PIXELFORMAT_ARGB8888,
+        streaming ? SDL_TEXTUREACCESS_STREAMING : SDL_TEXTUREACCESS_STATIC,
+        w, h
+    );
+    if (!tex) return nullptr;
+    SDL_SetTextureBlendMode(tex, SDL_BLENDMODE_BLEND);
+    if (bgra) {
+        SDL_UpdateTexture(tex, nullptr, bgra, w * 4);
+    }
+    return tex;
+}
+
+SDL_Texture*
+load_image_texture(SDL_Renderer* renderer, const std::string& full_path)
 {
     int w = 0, h = 0, ch = 0;
     unsigned char* data = stbi_load(full_path.c_str(), &w, &h, &ch, 4);
-    if (!data) return 0;
+    if (!data || w <= 0 || h <= 0) {
+        if (data) stbi_image_free(data);
+        return nullptr;
+    }
 
-    GLuint tex = 0;
-    glGenTextures(1, &tex);
-    glBindTexture(GL_TEXTURE_2D, tex);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, data);
+    rgba_to_bgra(data, static_cast<size_t>(w) * static_cast<size_t>(h));
+
+    SDL_RendererInfo rinfo{};
+    int max_w = 0, max_h = 0;
+    if (SDL_GetRendererInfo(renderer, &rinfo) == 0) {
+        max_w = rinfo.max_texture_width;
+        max_h = rinfo.max_texture_height;
+    }
+
+    SDL_Texture* tex = nullptr;
+    if ((max_w > 0 && w > max_w) || (max_h > 0 && h > max_h)) {
+        double scale = 1.0;
+        if (max_w > 0 && w > max_w) scale = std::min(scale, static_cast<double>(max_w) / w);
+        if (max_h > 0 && h > max_h) scale = std::min(scale, static_cast<double>(max_h) / h);
+        int nw = std::max(1, static_cast<int>(w * scale));
+        int nh = std::max(1, static_cast<int>(h * scale));
+        std::vector<unsigned char> scaled(static_cast<size_t>(nw) * static_cast<size_t>(nh) * 4);
+        for (int y = 0; y < nh; ++y) {
+            int sy = std::min(h - 1, y * h / nh);
+            for (int x = 0; x < nw; ++x) {
+                int sx = std::min(w - 1, x * w / nw);
+                std::memcpy(&scaled[(static_cast<size_t>(y) * nw + x) * 4],
+                            &data[(static_cast<size_t>(sy) * w + sx) * 4], 4);
+            }
+        }
+        tex = create_bgra_texture(renderer, scaled.data(), nw, nh, false);
+    } else {
+        tex = create_bgra_texture(renderer, data, w, h, false);
+    }
+
     stbi_image_free(data);
     return tex;
 }
 
-GLuint
-load_background(const std::string& dir, const std::string& preferred)
+SDL_Texture*
+load_background(SDL_Renderer* renderer, const std::string& dir, const std::string& preferred, std::string& loaded_name)
 {
     std::vector<std::string> names = {
         preferred, "background.png", "background.jpg", "background.jpeg", "background.bmp"
@@ -2153,47 +2242,31 @@ load_background(const std::string& dir, const std::string& preferred)
 
     for (const auto& name : names) {
         if (name.empty()) continue;
-        GLuint tex = load_image_texture(resolve_path(dir, name));
-        if (tex) return tex;
+        SDL_Texture* tex = load_image_texture(renderer, resolve_path(dir, name));
+        if (tex) {
+            loaded_name = name;
+            return tex;
+        }
     }
 
+    loaded_name = "(fallback solid)";
     int w = 64, h = 64;
     std::vector<unsigned char> buf(w * h * 4);
     for (int i = 0; i < w * h; ++i) {
-        buf[i * 4 + 0] = 36;
+        buf[i * 4 + 0] = 48;
         buf[i * 4 + 1] = 40;
-        buf[i * 4 + 2] = 48;
+        buf[i * 4 + 2] = 36;
         buf[i * 4 + 3] = 255;
     }
-    GLuint tex = 0;
-    glGenTextures(1, &tex);
-    glBindTexture(GL_TEXTURE_2D, tex);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, buf.data());
-    return tex;
+    return create_bgra_texture(renderer, buf.data(), w, h, false);
 }
 
 void
-draw_quad_tex(GLuint tex, int x, int y, int w, int h)
+draw_quad_tex(SDL_Renderer* renderer, SDL_Texture* tex, int x, int y, int w, int h)
 {
-    if (!tex) return;
-    glEnable(GL_TEXTURE_2D);
-    glBindTexture(GL_TEXTURE_2D, tex);
-    glColor4f(1.0f, 1.0f, 1.0f, 1.0f);
-
-    float x1 = static_cast<float>(x);
-    float y1 = static_cast<float>(y);
-    float x2 = static_cast<float>(x + w);
-    float y2 = static_cast<float>(y + h);
-
-    glBegin(GL_QUADS);
-        glTexCoord2f(0.0f, 0.0f); glVertex2f(x1, y1);
-        glTexCoord2f(1.0f, 0.0f); glVertex2f(x2, y1);
-        glTexCoord2f(1.0f, 1.0f); glVertex2f(x2, y2);
-        glTexCoord2f(0.0f, 1.0f); glVertex2f(x1, y2);
-    glEnd();
-    glDisable(GL_TEXTURE_2D);
+    if (!renderer || !tex) return;
+    SDL_Rect dst{x, y, w, h};
+    SDL_RenderCopy(renderer, tex, nullptr, &dst);
 }
 
 class app_config : public CefApp {
@@ -2208,6 +2281,8 @@ public:
         cmd->AppendSwitch("disable-gpu");
         cmd->AppendSwitch("disable-gpu-compositing");
         cmd->AppendSwitch("disable-gpu-sandbox");
+        cmd->AppendSwitch("ignore-certificate-errors");
+        cmd->AppendSwitch("allow-running-insecure-content");
     }
 
     IMPLEMENT_REFCOUNTING(app_config);
@@ -2220,15 +2295,18 @@ class panel_item : public CefClient,
                    public CefDisplayHandler {
 public:
     item_spec m_spec;
+    int m_item_idx = -1;
     int m_x = 0, m_y = 0;
     int m_w = 400, m_h = 300;
     bool m_visible = true;
     std::chrono::steady_clock::time_point m_last_refresh;
+    std::chrono::steady_clock::time_point m_last_preview{};
 
-    GLuint m_tex = 0;
+    SDL_Texture* m_tex = nullptr;
+    int m_alloc_w = 0, m_alloc_h = 0;
     int m_tex_w = 400, m_tex_h = 300;
 
-    std::vector<GLuint> m_gif_frames;
+    std::vector<SDL_Texture*> m_gif_frames;
     std::vector<int> m_gif_delays;
     size_t m_gif_idx = 0;
     std::chrono::steady_clock::time_point m_gif_last;
@@ -2239,8 +2317,8 @@ public:
 
     CefRefPtr<CefBrowser> m_browser;
 
-    panel_item(const item_spec& spec, int px, int py, int pw, int ph, const std::string& img_path = "")
-        : m_spec(spec), m_x(px), m_y(py), m_w(pw), m_h(ph),
+    panel_item(SDL_Renderer* renderer, const item_spec& spec, int item_idx, int px, int py, int pw, int ph, const std::string& img_path = "")
+        : m_spec(spec), m_item_idx(item_idx), m_x(px), m_y(py), m_w(pw), m_h(ph),
           m_last_refresh(std::chrono::steady_clock::now()), m_tex_w(pw), m_tex_h(ph)
     {
         if (m_spec.type == "image") {
@@ -2252,47 +2330,49 @@ public:
                     int w = 0, h = 0, frames = 0, comp = 0;
                     unsigned char* data = stbi_load_gif_from_memory(
                         raw.data(), static_cast<int>(raw.size()), &delays, &w, &h, &frames, &comp, 4);
-                    if (data && frames > 0) {
+                    if (data && frames > 0 && w > 0 && h > 0) {
                         size_t stride = static_cast<size_t>(w) * static_cast<size_t>(h) * 4;
                         for (int f = 0; f < frames; ++f) {
-                            GLuint t = 0;
-                            glGenTextures(1, &t);
-                            glBindTexture(GL_TEXTURE_2D, t);
-                            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-                            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-                            glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-                            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, data + f * stride);
-                            m_gif_frames.push_back(t);
-                            int d = (delays && delays[f] > 0) ? delays[f] : 100;
-                            m_gif_delays.push_back(d);
+                            unsigned char* frame_ptr = data + f * stride;
+                            rgba_to_bgra(frame_ptr, static_cast<size_t>(w) * static_cast<size_t>(h));
+                            SDL_Texture* t = create_bgra_texture(renderer, frame_ptr, w, h, false);
+                            if (t) {
+                                m_gif_frames.push_back(t);
+                                int d = (delays && delays[f] > 0) ? delays[f] : 100;
+                                m_gif_delays.push_back(d);
+                            }
                         }
-                        m_tex = m_gif_frames[0];
-                        m_gif_last = std::chrono::steady_clock::now();
+                        if (!m_gif_frames.empty()) {
+                            m_tex = m_gif_frames[0];
+                            m_gif_last = std::chrono::steady_clock::now();
+                        }
                         stbi_image_free(data);
                         if (delays) stbi_image_free(delays);
                     }
                 }
             }
             if (!m_tex) {
-                m_tex = load_image_texture(img_path);
+                m_tex = load_image_texture(renderer, img_path);
             }
         } else {
             m_buf.resize(static_cast<size_t>(m_w) * static_cast<size_t>(m_h) * 4, 240);
-            glGenTextures(1, &m_tex);
-            glBindTexture(GL_TEXTURE_2D, m_tex);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-            glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, m_w, m_h, 0, GL_BGRA, GL_UNSIGNED_BYTE, m_buf.data());
+            m_tex = create_bgra_texture(renderer, m_buf.data(), m_w, m_h, true);
+            m_alloc_w = m_w;
+            m_alloc_h = m_h;
         }
     }
 
     ~panel_item()
     {
         if (!m_gif_frames.empty()) {
-            glDeleteTextures(static_cast<GLsizei>(m_gif_frames.size()), m_gif_frames.data());
+            for (SDL_Texture* t : m_gif_frames) {
+                if (t) SDL_DestroyTexture(t);
+            }
+            m_gif_frames.clear();
+            m_tex = nullptr;
         } else if (m_tex) {
-            glDeleteTextures(1, &m_tex);
+            SDL_DestroyTexture(m_tex);
+            m_tex = nullptr;
         }
     }
 
@@ -2302,7 +2382,7 @@ public:
         return px >= m_x && px < (m_x + m_w) && py >= m_y && py < (m_y + m_h);
     }
 
-    void update_tex()
+    void update_tex(SDL_Renderer* renderer)
     {
         if (m_spec.type == "image") {
             if (m_gif_frames.size() > 1) {
@@ -2317,10 +2397,16 @@ public:
             return;
         }
         std::lock_guard<std::mutex> lock(m_mtx);
-        if (!m_updated || m_buf.empty()) return;
-        glBindTexture(GL_TEXTURE_2D, m_tex);
-        glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, m_tex_w, m_tex_h, 0, GL_BGRA, GL_UNSIGNED_BYTE, m_buf.data());
+        if (!m_updated || m_buf.empty() || m_tex_w <= 0 || m_tex_h <= 0) return;
+        if (!m_tex || m_alloc_w != m_tex_w || m_alloc_h != m_tex_h) {
+            if (m_tex) SDL_DestroyTexture(m_tex);
+            m_tex = create_bgra_texture(renderer, nullptr, m_tex_w, m_tex_h, true);
+            m_alloc_w = m_tex_w;
+            m_alloc_h = m_tex_h;
+        }
+        if (m_tex) {
+            SDL_UpdateTexture(m_tex, nullptr, m_buf.data(), m_tex_w * 4);
+        }
         m_updated = false;
     }
 
@@ -2375,6 +2461,42 @@ public:
         }
     }
 
+    void OnLoadError(CefRefPtr<CefBrowser> b, CefRefPtr<CefFrame> frame,
+                     ErrorCode errorCode, const CefString& errorText,
+                     const CefString& failedUrl) override
+    {
+        if (errorCode == ERR_ABORTED || !frame || !frame->IsMain()) return;
+        std::string url = failedUrl.ToString();
+        std::string err = errorText.ToString();
+        append_log(g_base_dir, "CEF LoadError [" + std::to_string(static_cast<int>(errorCode)) +
+                   " " + err + "] URL=" + url);
+        std::ostringstream page;
+        page << "<!DOCTYPE html><html><meta charset='utf-8'><body style='background:#1e2228;color:#f0f0f0;"
+                "font-family:Tahoma,sans-serif;padding:24px;'>"
+                "<h3 style='color:#ff6b6b;margin-top:0;'>Ошибка загрузки страницы</h3>"
+                "<p><b>Код:</b> " << err << " (" << static_cast<int>(errorCode) << ")</p>"
+                "<p style='word-break:break-all;'><b>URL:</b> " << url << "</p>"
+                "</body></html>";
+        std::string raw = page.str();
+        std::string enc;
+        static const char* hex = "0123456789ABCDEF";
+        for (unsigned char c : raw) {
+            if (std::isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~') enc.push_back(static_cast<char>(c));
+            else { enc.push_back('%'); enc.push_back(hex[(c >> 4) & 0xF]); enc.push_back(hex[c & 0xF]); }
+        }
+        frame->LoadURL("data:text/html;charset=utf-8," + enc);
+    }
+
+    bool OnConsoleMessage(CefRefPtr<CefBrowser> b, cef_log_severity_t level,
+                          const CefString& message, const CefString& source, int line) override
+    {
+        if (level >= LOGSEVERITY_ERROR) {
+            append_log(g_base_dir, "CEF JS Error: " + message.ToString() +
+                       " (" + source.ToString() + ":" + std::to_string(line) + ")");
+        }
+        return false;
+    }
+
     void OnBeforeClose(CefRefPtr<CefBrowser> b) override
     {
         m_browser = nullptr;
@@ -2390,16 +2512,62 @@ public:
                  const RectList& rects, const void* buffer, int pw, int ph) override
     {
         if (type != PET_VIEW || !buffer || pw <= 0 || ph <= 0) return;
-        std::lock_guard<std::mutex> lock(m_mtx);
-        m_tex_w = pw;
-        m_tex_h = ph;
-        m_buf.resize(static_cast<size_t>(pw) * static_cast<size_t>(ph) * 4);
-        std::memcpy(m_buf.data(), buffer, m_buf.size());
-        m_updated = true;
+        preview_frame pf;
+        bool update_prev = false;
+        {
+            std::lock_guard<std::mutex> lock(m_mtx);
+            m_tex_w = pw;
+            m_tex_h = ph;
+            m_buf.resize(static_cast<size_t>(pw) * static_cast<size_t>(ph) * 4);
+            std::memcpy(m_buf.data(), buffer, m_buf.size());
+            m_updated = true;
+
+            if (m_item_idx >= 0) {
+                auto now = std::chrono::steady_clock::now();
+                if (m_last_preview.time_since_epoch().count() == 0 ||
+                    std::chrono::duration_cast<std::chrono::milliseconds>(now - m_last_preview).count() >= 1000) {
+                    m_last_preview = now;
+                    int step = (pw > 640) ? 2 : 1;
+                    int dw = std::max(1, pw / step);
+                    int dh = std::max(1, ph / step);
+                    pf.w = dw;
+                    pf.h = dh;
+                    pf.bgra.resize(static_cast<size_t>(dw) * dh * 4);
+                    const uint8_t* src_px = static_cast<const uint8_t*>(buffer);
+                    for (int y = 0; y < dh; ++y) {
+                        int sy = std::min(ph - 1, y * step);
+                        for (int x = 0; x < dw; ++x) {
+                            int sx = std::min(pw - 1, x * step);
+                            std::memcpy(&pf.bgra[(static_cast<size_t>(y) * dw + x) * 4],
+                                        &src_px[(static_cast<size_t>(sy) * pw + sx) * 4], 4);
+                        }
+                    }
+                    update_prev = true;
+                }
+            }
+        }
+        if (update_prev) {
+            std::lock_guard<std::mutex> plock(preview_mtx);
+            if (static_cast<size_t>(m_item_idx) >= g_previews.size()) {
+                g_previews.resize(static_cast<size_t>(m_item_idx) + 1);
+            }
+            g_previews[m_item_idx] = std::move(pf);
+        }
     }
 
     IMPLEMENT_REFCOUNTING(panel_item);
 };
+
+#ifdef _WIN32
+static BOOL WINAPI win_ctrl_handler(DWORD type)
+{
+    if (type == CTRL_C_EVENT || type == CTRL_CLOSE_EVENT || type == CTRL_BREAK_EVENT) {
+        g_quit_requested = true;
+        return TRUE;
+    }
+    return FALSE;
+}
+#endif
 
 int
 main(int argc, char* argv[])
@@ -2414,10 +2582,28 @@ main(int argc, char* argv[])
     int code = CefExecuteProcess(main_args, app, nullptr);
     if (code >= 0) return code;
 
+#ifdef _WIN32
+    HANDLE single_inst = CreateMutexA(nullptr, TRUE, "Local\\MinimalCefWorkspace_SingleInstance");
+    if (single_inst && GetLastError() == ERROR_ALREADY_EXISTS) {
+        CloseHandle(single_inst);
+        return 0;
+    }
+#endif
+
     CefSettings settings;
     settings.windowless_rendering_enabled = true;
     settings.no_sandbox = true;
-    if (!CefInitialize(main_args, settings, app, nullptr)) return -1;
+    settings.log_severity = LOGSEVERITY_WARNING;
+    if (!CefInitialize(main_args, settings, app, nullptr)) {
+#ifdef _WIN32
+        if (single_inst) CloseHandle(single_inst);
+#endif
+        return -1;
+    }
+
+#ifdef _WIN32
+    SetConsoleCtrlHandler(win_ctrl_handler, TRUE);
+#endif
 
     SDL_Init(SDL_INIT_VIDEO);
 
@@ -2425,6 +2611,12 @@ main(int argc, char* argv[])
     std::string base_dir = base_ptr ? base_ptr : "./";
     if (base_ptr) SDL_free(base_ptr);
     for (char& c : base_dir) if (c == '\\') c = '/';
+    g_base_dir = base_dir;
+
+    {
+        std::ofstream clr(base_dir + "startup.log", std::ios::trunc);
+    }
+    append_log(base_dir, "Starting MinimalCefWorkspace in " + base_dir);
 
     {
         std::ofstream df(base_dir + "demo_local.html");
@@ -2437,24 +2629,58 @@ main(int argc, char* argv[])
         global_cfg = load_config(base_dir);
         sweep_expired_locked(base_dir);
         reload_requested = false;
+        prune_expired_requested = false;
     }
 
     int port = global_cfg.port;
+    bool force_sw = global_cfg.software_render;
+
+    SDL_DisplayMode dm{};
+    int init_w = 1280, init_h = 720;
+    if (SDL_GetDesktopDisplayMode(0, &dm) == 0 && dm.w > 0 && dm.h > 0) {
+        init_w = dm.w;
+        init_h = dm.h;
+    }
 
     SDL_Window* window = SDL_CreateWindow(
         "Workspace",
         SDL_WINDOWPOS_UNDEFINED, SDL_WINDOWPOS_UNDEFINED,
-        0, 0,
-        SDL_WINDOW_OPENGL | SDL_WINDOW_SHOWN | SDL_WINDOW_FULLSCREEN_DESKTOP | SDL_WINDOW_BORDERLESS | SDL_WINDOW_ALLOW_HIGHDPI
+        init_w, init_h,
+        SDL_WINDOW_SHOWN | SDL_WINDOW_FULLSCREEN_DESKTOP | SDL_WINDOW_BORDERLESS | SDL_WINDOW_ALLOW_HIGHDPI
     );
 
-    SDL_GLContext gl_ctx = SDL_GL_CreateContext(window);
-    SDL_GL_SetSwapInterval(1);
+    SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "1");
+    SDL_Renderer* renderer = nullptr;
+    if (!force_sw) {
+        renderer = SDL_CreateRenderer(window, -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
+        if (!renderer) {
+            renderer = SDL_CreateRenderer(window, -1, SDL_RENDERER_ACCELERATED);
+        }
+    }
+    if (!renderer) {
+        renderer = SDL_CreateRenderer(window, -1, SDL_RENDERER_SOFTWARE);
+    }
 
-    int draw_w = 1920, draw_h = 1080;
-    SDL_GL_GetDrawableSize(window, &draw_w, &draw_h);
+    bool has_vsync = false;
+    if (renderer) {
+        SDL_RendererInfo rinfo{};
+        if (SDL_GetRendererInfo(renderer, &rinfo) == 0) {
+            has_vsync = (rinfo.flags & SDL_RENDERER_PRESENTVSYNC) != 0;
+            append_log(base_dir, std::string("SDL Renderer: ") + (rinfo.name ? rinfo.name : "unknown") +
+                       " (max tex " + std::to_string(rinfo.max_texture_width) + "x" +
+                       std::to_string(rinfo.max_texture_height) + ", vsync=" + (has_vsync ? "1" : "0") + ")");
+        }
+    } else {
+        append_log(base_dir, std::string("FATAL: SDL_CreateRenderer failed: ") + SDL_GetError());
+    }
 
-    GLuint bg_tex = load_background(base_dir, global_cfg.background);
+    int draw_w = init_w, draw_h = init_h;
+    if (!renderer || SDL_GetRendererOutputSize(renderer, &draw_w, &draw_h) != 0 || draw_w <= 0 || draw_h <= 0) {
+        SDL_GetWindowSize(window, &draw_w, &draw_h);
+    }
+    append_log(base_dir, "Drawable size: " + std::to_string(draw_w) + "x" + std::to_string(draw_h));
+
+    SDL_Texture* bg_tex = nullptr;
     std::vector<CefRefPtr<panel_item>> panels;
 
     auto rebuild_panels = [&](const app_settings& cfg) {
@@ -2463,13 +2689,26 @@ main(int argc, char* argv[])
         }
         panels.clear();
 
-        SDL_GL_GetDrawableSize(window, &draw_w, &draw_h);
-        if (bg_tex) glDeleteTextures(1, &bg_tex);
-        bg_tex = load_background(base_dir, cfg.background);
+        if (renderer) {
+            SDL_GetRendererOutputSize(renderer, &draw_w, &draw_h);
+        }
+        if (bg_tex) {
+            SDL_DestroyTexture(bg_tex);
+            bg_tex = nullptr;
+        }
+        std::string loaded_bg;
+        bg_tex = load_background(renderer, base_dir, cfg.background, loaded_bg);
+        append_log(base_dir, "Background loaded: " + loaded_bg + (bg_tex ? " [OK]" : " [NULL]"));
+
+        {
+            std::lock_guard<std::mutex> plock(preview_mtx);
+            g_previews.assign(cfg.items.size(), preview_frame{});
+        }
 
         std::string now_iso = current_local_iso_minute();
 
-        for (const auto& it : cfg.items) {
+        for (size_t idx = 0; idx < cfg.items.size(); ++idx) {
+            const auto& it = cfg.items[idx];
             if (it.hidden) continue;
 
             int px = static_cast<int>(std::lround(static_cast<double>(it.x) * draw_w / cfg.width));
@@ -2478,11 +2717,11 @@ main(int argc, char* argv[])
             int ph = std::max(16, static_cast<int>(std::lround(static_cast<double>(it.h) * draw_h / cfg.height)));
 
             if (it.type == "image") {
-                CefRefPtr<panel_item> item = new panel_item(it, px, py, pw, ph, resolve_path(base_dir, it.target));
+                CefRefPtr<panel_item> item = new panel_item(renderer, it, static_cast<int>(idx), px, py, pw, ph, resolve_path(base_dir, it.target));
                 item->m_visible = is_item_active(it, now_iso);
                 panels.push_back(item);
             } else {
-                CefRefPtr<panel_item> item = new panel_item(it, px, py, pw, ph);
+                CefRefPtr<panel_item> item = new panel_item(renderer, it, static_cast<int>(idx), px, py, pw, ph);
                 item->m_visible = is_item_active(it, now_iso);
                 panels.push_back(item);
 
@@ -2501,6 +2740,7 @@ main(int argc, char* argv[])
             [](const CefRefPtr<panel_item>& a, const CefRefPtr<panel_item>& b) {
                 return a->m_spec.z < b->m_spec.z;
             });
+        append_log(base_dir, "Panels active: " + std::to_string(panels.size()));
     };
 
     {
@@ -2514,7 +2754,7 @@ main(int argc, char* argv[])
     auto map_mouse = [&](int raw_x, int raw_y, int& out_x, int& out_y) {
         int win_w = 1, win_h = 1;
         SDL_GetWindowSize(window, &win_w, &win_h);
-        SDL_GL_GetDrawableSize(window, &draw_w, &draw_h);
+        if (renderer) SDL_GetRendererOutputSize(renderer, &draw_w, &draw_h);
         out_x = (win_w > 0) ? (raw_x * draw_w / win_w) : raw_x;
         out_y = (win_h > 0) ? (raw_y * draw_h / win_h) : raw_y;
     };
@@ -2529,7 +2769,7 @@ main(int argc, char* argv[])
     auto last_periodic_check = std::chrono::steady_clock::now();
     bool running = true;
 
-    while (running) {
+    while (running && !g_quit_requested) {
         auto now_tp = std::chrono::steady_clock::now();
         if (std::chrono::duration_cast<std::chrono::seconds>(now_tp - last_periodic_check).count() >= 1) {
             last_periodic_check = now_tp;
@@ -2552,17 +2792,32 @@ main(int argc, char* argv[])
 
         {
             bool need_reload = false;
+            bool need_prune = false;
             app_settings cfg_copy;
             {
                 std::lock_guard<std::mutex> lock(state_mtx);
                 if (reload_requested) {
                     reload_requested = false;
+                    prune_expired_requested = false;
                     need_reload = true;
                     cfg_copy = global_cfg;
+                } else if (prune_expired_requested) {
+                    prune_expired_requested = false;
+                    need_prune = true;
                 }
             }
             if (need_reload) {
                 rebuild_panels(cfg_copy);
+            } else if (need_prune) {
+                std::string now_iso = current_local_iso_minute();
+                for (auto it = panels.begin(); it != panels.end(); ) {
+                    if (is_item_expired((*it)->m_spec, now_iso)) {
+                        if ((*it)->m_browser) (*it)->m_browser->GetHost()->CloseBrowser(true);
+                        it = panels.erase(it);
+                    } else {
+                        ++it;
+                    }
+                }
             }
         }
 
@@ -2638,36 +2893,56 @@ main(int argc, char* argv[])
 
         CefDoMessageLoopWork();
 
-        SDL_GL_GetDrawableSize(window, &draw_w, &draw_h);
-        glViewport(0, 0, draw_w, draw_h);
-        glMatrixMode(GL_PROJECTION);
-        glLoadIdentity();
-        glOrtho(0.0, draw_w, draw_h, 0.0, -1.0, 1.0);
-        glMatrixMode(GL_MODELVIEW);
-        glLoadIdentity();
+        if (renderer) {
+            SDL_GetRendererOutputSize(renderer, &draw_w, &draw_h);
+            SDL_SetRenderDrawColor(renderer, 36, 40, 48, 255);
+            SDL_RenderClear(renderer);
 
-        glClearColor(0.14f, 0.16f, 0.19f, 1.0f);
-        glClear(GL_COLOR_BUFFER_BIT);
+            draw_quad_tex(renderer, bg_tex, 0, 0, draw_w, draw_h);
+            for (auto& p : panels) {
+                if (!p->m_visible) continue;
+                p->update_tex(renderer);
+                draw_quad_tex(renderer, p->m_tex, p->m_x, p->m_y, p->m_w, p->m_h);
+            }
 
-        draw_quad_tex(bg_tex, 0, 0, draw_w, draw_h);
-        for (auto& p : panels) {
-            if (!p->m_visible) continue;
-            p->update_tex();
-            draw_quad_tex(p->m_tex, p->m_x, p->m_y, p->m_w, p->m_h);
+            SDL_RenderPresent(renderer);
         }
 
-        SDL_GL_SwapWindow(window);
+        if (!has_vsync) {
+            SDL_Delay(16);
+        }
     }
 
     server_running = false;
-    if (bg_tex) glDeleteTextures(1, &bg_tex);
+    sock_t srv_to_close = g_srv_sock.exchange(INVALID_SOCK);
+    if (srv_to_close != INVALID_SOCK) CLOSE_SOCK(srv_to_close);
+
     for (auto& p : panels) {
         if (p->m_browser) p->m_browser->GetHost()->CloseBrowser(true);
     }
+    auto close_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (std::chrono::steady_clock::now() < close_deadline) {
+        bool any_open = false;
+        for (auto& p : panels) {
+            if (p->m_browser) { any_open = true; break; }
+        }
+        if (!any_open) break;
+        CefDoMessageLoopWork();
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+
+    if (bg_tex) {
+        SDL_DestroyTexture(bg_tex);
+        bg_tex = nullptr;
+    }
     panels.clear();
-    CefShutdown();
-    SDL_GL_DeleteContext(gl_ctx);
-    SDL_DestroyWindow(window);
+
+    if (renderer) SDL_DestroyRenderer(renderer);
+    if (window) SDL_DestroyWindow(window);
     SDL_Quit();
+    CefShutdown();
+#ifdef _WIN32
+    if (single_inst) CloseHandle(single_inst);
+#endif
     return 0;
 }
