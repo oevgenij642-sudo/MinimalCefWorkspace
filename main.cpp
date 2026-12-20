@@ -412,7 +412,7 @@ format_cef_url(const std::string& base_dir, const std::string& type, const std::
 {
     std::string val = trim_str(raw);
     for (char& c : val) {
-        if (c == '\') c = '/';
+        if (c == '\\') c = '/';
     }
 
     if (type == "file") {
