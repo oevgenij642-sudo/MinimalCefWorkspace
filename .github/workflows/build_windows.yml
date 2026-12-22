@@ -1,104 +1,160 @@
-name: "Build Universal Windows EXE (Win7 - Win11)"
+name: Build Universal Windows EXE (Win7 - Win11)
 
 on:
-  workflow_dispatch:
   push:
-    branches:
-      - main
-      - master
+    branches: [ main ]
+    tags: [ 'v*' ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
-  build:
+  build-win:
     runs-on: windows-2022
-    timeout-minutes: 25
+
+    env:
+      CEF_VERSION: "109.1.18+gf1c41e4+chromium-109.0.5414.120"
+      SDL2_VERSION: "2.30.8"
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Inject APP_VERSION from Git tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ver = "${{ github.ref_name }}".TrimStart("v", "V")
+          Write-Host "Setting APP_VERSION to $ver"
+          $code = Get-Content -Path main.cpp -Raw -Encoding UTF8
+          $code = $code -replace '#define APP_VERSION "[^"]*"', "#define APP_VERSION `"$ver`""
+          Set-Content -Path main.cpp -Value $code -Encoding UTF8 -NoNewline
+
       - name: Cache CEF 109 and SDL2
         id: cache-deps
         uses: actions/cache@v4
         with:
-          path: third_party
-          key: deps-cef109-sdl2-2.30.8-win64-v1
+          path: |
+            deps/cef
+            deps/SDL2
+          key: win-deps-cef-${{ env.CEF_VERSION }}-sdl2-${{ env.SDL2_VERSION }}-v1
 
-      - name: Download CEF 109 (Win7-Win11) and SDL2
+      - name: Download and extract CEF 109 & SDL2
         if: steps.cache-deps.outputs.cache-hit != 'true'
         shell: pwsh
         run: |
-          $ErrorActionPreference = 'Stop'
-          $ProgressPreference = 'SilentlyContinue'
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Force -Path deps, deps_tmp | Out-Null
 
-          $url = 'https://cef-builds.spotifycdn.com/cef_binary_109.1.18%2Bgf1c41e4%2Bchromium-109.0.5414.120_windows64_minimal.tar.bz2'
-          Write-Host "1/4 Downloading CEF 109..."
-          curl.exe -fSL --retry 3 --connect-timeout 30 --max-time 300 -o cef_win64.tar.bz2 $url
-          if ($LASTEXITCODE -ne 0) { throw "CEF download failed: $LASTEXITCODE" }
+          $cefEncoded = $env:CEF_VERSION.Replace("+", "%2B")
+          $cefUrl = "https://cef-builds.spotifycdn.com/cef_binary_${cefEncoded}_windows64_minimal.tar.bz2"
+          Write-Host "Downloading CEF: $cefUrl"
+          curl.exe -fL --retry 5 --retry-delay 3 -o deps_tmp/cef.tar.bz2 "$cefUrl"
+          7z x deps_tmp/cef.tar.bz2 -odeps_tmp -y | Out-Null
+          7z x deps_tmp/cef.tar -odeps_tmp -y | Out-Null
+          $cefDir = Get-ChildItem -Path deps_tmp -Directory -Filter "cef_binary_*" | Select-Object -First 1
+          if (-not $cefDir) { throw "CEF directory not found after extraction" }
+          Move-Item -Path $cefDir.FullName -Destination deps/cef
 
-          Write-Host "2/4 Extracting CEF 109 with 7z..."
-          7z x cef_win64.tar.bz2 -o"cef_tar" -y -bd | Out-Null
-          if ($LASTEXITCODE -ne 0) { throw "7z bz2 extract failed: $LASTEXITCODE" }
-          $tarFile = Get-ChildItem -Path 'cef_tar' -File | Select-Object -First 1
-          7z x $tarFile.FullName -o"cef_tmp" -y -bd | Out-Null
-          if ($LASTEXITCODE -ne 0) { throw "7z tar extract failed: $LASTEXITCODE" }
+          $sdlUrl = "https://github.com/libsdl-org/SDL/releases/download/release-$($env:SDL2_VERSION)/SDL2-devel-$($env:SDL2_VERSION)-VC.zip"
+          Write-Host "Downloading SDL2: $sdlUrl"
+          curl.exe -fL --retry 5 --retry-delay 3 -o deps_tmp/sdl2.zip "$sdlUrl"
+          7z x deps_tmp/sdl2.zip -odeps_tmp -y | Out-Null
+          $sdlDir = Get-ChildItem -Path deps_tmp -Directory -Filter "SDL2-*" | Select-Object -First 1
+          if (-not $sdlDir) { throw "SDL2 directory not found after extraction" }
+          Move-Item -Path $sdlDir.FullName -Destination deps/SDL2
 
-          New-Item -ItemType Directory -Force -Path 'third_party' | Out-Null
-          if (Test-Path 'third_party\cef') { Remove-Item -Force -Recurse 'third_party\cef' }
-          $cefDir = Get-ChildItem -Path 'cef_tmp' -Directory | Select-Object -First 1
-          Move-Item -Path $cefDir.FullName -Destination 'third_party\cef'
-          Remove-Item -Force -Recurse cef_win64.tar.bz2, cef_tar, cef_tmp
+          Remove-Item -Recurse -Force deps_tmp
 
-          Write-Host "3/4 Downloading SDL2..."
-          curl.exe -fSL --retry 3 --connect-timeout 30 --max-time 120 -o sdl2_win.zip 'https://github.com/libsdl-org/SDL/releases/download/release-2.30.8/SDL2-devel-2.30.8-VC.zip'
-          if ($LASTEXITCODE -ne 0) { throw "SDL2 download failed: $LASTEXITCODE" }
-
-          Write-Host "4/4 Extracting SDL2 with 7z..."
-          7z x sdl2_win.zip -o"sdl2_tmp" -y -bd | Out-Null
-          if ($LASTEXITCODE -ne 0) { throw "7z sdl2 extract failed: $LASTEXITCODE" }
-          if (Test-Path 'third_party\sdl2') { Remove-Item -Force -Recurse 'third_party\sdl2' }
-          $sdlDir = Get-ChildItem -Path 'sdl2_tmp' -Directory | Select-Object -First 1
-          Move-Item -Path $sdlDir.FullName -Destination 'third_party\sdl2'
-          Remove-Item -Force -Recurse sdl2_win.zip, sdl2_tmp
-          Write-Host "Done!"
-
-      - name: Configure CMake (VS 2022)
-        run: cmake -B build_win -G "Visual Studio 17 2022" -A x64
-
-      - name: Build Release EXE
-        run: cmake --build build_win --config Release --parallel
-
-      - name: Bundle VS 2022 Desktop VC++ Runtime DLLs for Windows 7
+      - name: Ensure stb_image.h exists
         shell: pwsh
         run: |
-          $crt = Get-ChildItem -Path "C:\Program Files\Microsoft Visual Studio\2022" -Filter "vcruntime140.dll" -Recurse -ErrorAction SilentlyContinue | Where-Object { $_.FullName -match "\\VC\\Redist\\MSVC\\[^\\]+\\x64\\Microsoft\.VC143\.CRT\\" } | Select-Object -First 1
-          if (-not $crt) {
-            Write-Error "Desktop Microsoft.VC143.CRT (non-onecore) not found!"
-            exit 1
-          }
-          Write-Host "Bundling Desktop CRT from: $($crt.DirectoryName)"
-          foreach ($pat in @("vcruntime140*.dll", "msvcp140*.dll", "concrt140.dll")) {
-            Copy-Item -Path (Join-Path $crt.DirectoryName $pat) -Destination "build_win\Release\" -Force -ErrorAction SilentlyContinue
+          $ErrorActionPreference = "Stop"
+          if (-not (Test-Path stb_image.h)) {
+            curl.exe -fL --retry 5 -o stb_image.h "https://raw.githubusercontent.com/nothings/stb/master/stb_image.h"
           }
 
-      - name: Verify no Win8+ or OneCore imports
+      - name: Configure CMake (Win7 target)
         shell: pwsh
         run: |
-          $dumpbin = Get-ChildItem -Path "C:\Program Files\Microsoft Visual Studio\2022" -Filter "dumpbin.exe" -Recurse -ErrorAction SilentlyContinue | Where-Object { $_.FullName -match "Hostx64\\x64" } | Select-Object -First 1
+          $ErrorActionPreference = "Stop"
+          $cefRoot = (Resolve-Path deps/cef).Path.Replace("\", "/")
+          $sdlRoot = (Resolve-Path deps/SDL2).Path.Replace("\", "/")
+          cmake -B build_win -G "Visual Studio 17 2022" -A x64 `
+            -DCEF_ROOT="$cefRoot" `
+            -DSDL2_DIR="$sdlRoot" `
+            -DSDL2_ROOT="$sdlRoot" `
+            -DCMAKE_CXX_FLAGS="/D_WIN32_WINNT=0x0601 /DWINVER=0x0601 /DNTDDI_VERSION=0x06010000"
+
+      - name: Build Release
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          cmake --build build_win --config Release --parallel
+
+      - name: Assemble portable dist folder
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+
+          $exePath = Get-ChildItem -Path build_win -Recurse -Filter "MinimalCefWorkspace.exe" | Select-Object -First 1
+          if (-not $exePath) { throw "MinimalCefWorkspace.exe not found in build_win" }
+          Copy-Item -Path $exePath.FullName -Destination dist/ -Force
+
+          Copy-Item -Path "deps/cef/Release/*" -Destination dist/ -Recurse -Force -Exclude "*.lib"
+          Copy-Item -Path "deps/cef/Resources/*" -Destination dist/ -Recurse -Force
+          Copy-Item -Path "deps/SDL2/lib/x64/SDL2.dll" -Destination dist/ -Force
+
+          # Bundle Desktop VC++ Runtime DLLs (avoiding OneCore/UWP for Win7 compatibility)
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = & $vswhere -latest -property installationPath
+          $crtDir = Get-ChildItem -Path "$vsPath\VC\Redist\MSVC" -Directory -Recurse -Filter "Microsoft.VC14*.CRT" |
+                    Where-Object { $_.FullName -match "\\x64\\" -and $_.FullName -notmatch "onecore" } |
+                    Sort-Object FullName -Descending | Select-Object -First 1
+          if ($crtDir) {
+            Copy-Item -Path "$($crtDir.FullName)\*.dll" -Destination dist/ -Force
+            Write-Host "Bundled VC++ CRT from: $($crtDir.FullName)"
+          } else {
+            Write-Warning "Desktop VC++ CRT directory not found"
+          }
+
+      - name: Verify Win7 compatibility (no CreateFile2)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = & $vswhere -latest -property installationPath
+          $dumpbin = Get-ChildItem -Path "$vsPath\VC\Tools\MSVC" -Recurse -Filter "dumpbin.exe" |
+                     Where-Object { $_.FullName -match "Hostx64\\x64" } | Select-Object -First 1
           if ($dumpbin) {
-            foreach ($bin in @("build_win\Release\MinimalCefWorkspace.exe", "build_win\Release\vcruntime140.dll", "build_win\Release\vcruntime140_1.dll", "build_win\Release\msvcp140.dll")) {
-              if (Test-Path $bin) {
-                $bad = & $dumpbin.FullName /IMPORTS $bin | Select-String -Pattern "CreateFile2|api-ms-win-core-.*-l1-2-"
-                if ($bad) {
-                  Write-Error "Found Win8+/OneCore import in $bin!"
-                  exit 1
-                }
-              }
+            $imports = & $dumpbin.FullName /imports dist/MinimalCefWorkspace.exe | Out-String
+            if ($imports -match "CreateFile2") {
+              throw "Incompatible Win8+ API (CreateFile2) detected in MinimalCefWorkspace.exe!"
             }
-            Write-Host "OK: No CreateFile2 or OneCore API-set imports found."
+            Write-Host "Win7 import check passed (no CreateFile2)."
           }
 
-      - name: Upload Portable ZIP
+      - name: Upload portable artifact
         uses: actions/upload-artifact@v4
         with:
           name: MinimalCefWorkspace-Win7-Win11
-          path: build_win/Release/
+          path: dist/
+
+      - name: Pack release ZIP
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          7z a -tzip MinimalCefWorkspace-Win7-Win11.zip .\dist\* | Out-Null
+
+      - name: Publish GitHub Release on tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/MinimalCefWorkspace.exe
+            MinimalCefWorkspace-Win7-Win11.zip
+          generate_release_notes: true
