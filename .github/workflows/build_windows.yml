@@ -40,7 +40,7 @@ jobs:
             third_party/cef
             third_party/sdl2
             third_party/mbedtls
-          key: win-deps-cef-${{ env.CEF_VERSION }}-sdl2-${{ env.SDL2_VERSION }}-mbedtls-2.28-v3
+          key: win-deps-cef-${{ env.CEF_VERSION }}-sdl2-${{ env.SDL2_VERSION }}-mbedtls-2.28.10-v4
 
       - name: Download and extract CEF 109, SDL2 & mbedTLS
         if: steps.cache-deps.outputs.cache-hit != 'true'
@@ -70,7 +70,7 @@ jobs:
           Move-Item -Path $sdlDir.FullName -Destination third_party/sdl2
 
           if (Test-Path third_party/mbedtls) { Remove-Item -Recurse -Force third_party/mbedtls }
-          git clone --depth 1 --branch mbedtls-2.28 https://github.com/Mbed-TLS/mbedtls.git third_party/mbedtls
+          git clone --depth 1 --branch mbedtls-2.28.10 https://github.com/Mbed-TLS/mbedtls.git third_party/mbedtls
 
           Remove-Item -Recurse -Force deps_tmp
 
@@ -99,6 +99,7 @@ jobs:
             -DSDL2_DIR="$sdlRoot" `
             -DSDL2_ROOT="$sdlRoot" `
             -DSDL2_INCLUDE_DIR="$sdlRoot/include" `
+            -DCMAKE_POLICY_VERSION_MINIMUM=3.5 `
             -DCMAKE_CXX_FLAGS="/D_WIN32_WINNT=0x0601 /DWINVER=0x0601 /DNTDDI_VERSION=0x06010000"
 
       - name: Build Release
