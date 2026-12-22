@@ -1540,7 +1540,7 @@ struct tls_server_ctx {
 
     bool generate_self_signed(const std::string& cert_path, const std::string& key_path) {
         mbedtls_pk_context tmp_key;
-        mbedtls_x509write_crt crt;
+        mbedtls_x509write_cert crt;
         mbedtls_mpi serial;
         mbedtls_pk_init(&tmp_key);
         mbedtls_x509write_crt_init(&crt);
