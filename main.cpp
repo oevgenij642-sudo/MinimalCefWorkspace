@@ -6,6 +6,8 @@
 #include <fstream>
 #include <filesystem>
 #include <functional>
+#include <memory>
+#include <csignal>
 #include <utility>
 #include <mutex>
 #include <thread>
@@ -65,6 +67,17 @@ using sock_t = int;
 #include "include/cef_display_handler.h"
 #include "include/cef_request_handler.h"
 #include "include/cef_urlrequest.h"
+#ifdef USE_MBEDTLS
+#include "mbedtls/ssl.h"
+#include "mbedtls/entropy.h"
+#include "mbedtls/ctr_drbg.h"
+#include "mbedtls/x509_crt.h"
+#include "mbedtls/pk.h"
+#include "mbedtls/ecp.h"
+#include "mbedtls/bignum.h"
+#include "mbedtls/error.h"
+#include "mbedtls/net_sockets.h"
+#endif
 #include "include/wrapper/cef_helpers.h"
 
 namespace fs = std::filesystem;
@@ -91,6 +104,7 @@ struct app_settings {
     std::string heartbeat_url;
     int heartbeat_sec = 60;
     std::string update_url;
+    bool https_enabled = true;
     std::vector<item_spec> items;
 };
 
@@ -668,7 +682,8 @@ void save_config(const std::string& base_dir, const app_settings& cfg) {
         << "\nauth_user=" << cfg.auth_user << "\nauth_pass=" << cfg.auth_pass
         << "\nsoftware_render=" << (cfg.software_render ? 1 : 0)
         << "\nheartbeat_url=" << cfg.heartbeat_url << "\nheartbeat_sec=" << cfg.heartbeat_sec
-        << "\nupdate_url=" << cfg.update_url << "\n";
+        << "\nupdate_url=" << cfg.update_url
+        << "\nhttps_enabled=" << (cfg.https_enabled ? 1 : 0) << "\n";
     for (const auto& it : cfg.items) {
         out << "item=" << it.type << "|" << it.x << "|" << it.y << "|" << it.w << "|" << it.h
             << "|" << it.target << "|" << (it.schedule_mode.empty() ? "always" : it.schedule_mode)
@@ -720,6 +735,7 @@ app_settings load_config(const std::string& base_dir) {
         else if (key == "heartbeat_url") cfg.heartbeat_url = trim_str(val);
         else if (key == "heartbeat_sec") cfg.heartbeat_sec = std::clamp(std::atoi(val.c_str()), 0, 86400);
         else if (key == "update_url") cfg.update_url = trim_str(val);
+        else if (key == "https_enabled") cfg.https_enabled = (std::atoi(val.c_str()) != 0);
         else if (key == "item") {
             std::vector<std::string> pts;
             for (size_t start = 0;;) {
@@ -1490,11 +1506,700 @@ check_auth();load_state();
     return html;
 }
 
+#ifdef USE_MBEDTLS
+struct tls_server_ctx {
+    mbedtls_entropy_context entropy;
+    mbedtls_ctr_drbg_context ctr_drbg;
+    mbedtls_x509_crt srvcert;
+    mbedtls_pk_context pkey;
+    mbedtls_ssl_config conf;
+    std::mutex rng_mtx;
+    bool ready = false;
+
+    tls_server_ctx() {
+        mbedtls_entropy_init(&entropy);
+        mbedtls_ctr_drbg_init(&ctr_drbg);
+        mbedtls_x509_crt_init(&srvcert);
+        mbedtls_pk_init(&pkey);
+        mbedtls_ssl_config_init(&conf);
+    }
+
+    ~tls_server_ctx() {
+        mbedtls_ssl_config_free(&conf);
+        mbedtls_pk_free(&pkey);
+        mbedtls_x509_crt_free(&srvcert);
+        mbedtls_ctr_drbg_free(&ctr_drbg);
+        mbedtls_entropy_free(&entropy);
+    }
+
+    static int rng_cb(void* ctx, unsigned char* out, size_t len) {
+        auto* self = static_cast<tls_server_ctx*>(ctx);
+        std::lock_guard<std::mutex> lock(self->rng_mtx);
+        return mbedtls_ctr_drbg_random(&self->ctr_drbg, out, len);
+    }
+
+    bool generate_self_signed(const std::string& cert_path, const std::string& key_path) {
+        mbedtls_pk_context tmp_key;
+        mbedtls_x509write_crt crt;
+        mbedtls_mpi serial;
+        mbedtls_pk_init(&tmp_key);
+        mbedtls_x509write_crt_init(&crt);
+        mbedtls_mpi_init(&serial);
+
+        bool ok = false;
+        do {
+            if (mbedtls_pk_setup(&tmp_key, mbedtls_pk_info_from_type(MBEDTLS_PK_ECKEY)) != 0) break;
+            if (mbedtls_ecp_gen_key(MBEDTLS_ECP_DP_SECP256R1, mbedtls_pk_ec(tmp_key), rng_cb, this) != 0) break;
+
+            mbedtls_x509write_crt_set_version(&crt, MBEDTLS_X509_CRT_VERSION_3);
+            mbedtls_x509write_crt_set_md_alg(&crt, MBEDTLS_MD_SHA256);
+            mbedtls_x509write_crt_set_subject_key(&crt, &tmp_key);
+            mbedtls_x509write_crt_set_issuer_key(&crt, &tmp_key);
+            if (mbedtls_x509write_crt_set_subject_name(&crt, "CN=MinimalCefWorkspace,O=FTL,C=RU") != 0) break;
+            if (mbedtls_x509write_crt_set_issuer_name(&crt, "CN=MinimalCefWorkspace,O=FTL,C=RU") != 0) break;
+            if (mbedtls_mpi_read_string(&serial, 10, "1") != 0) break;
+            if (mbedtls_x509write_crt_set_serial(&crt, &serial) != 0) break;
+            if (mbedtls_x509write_crt_set_validity(&crt, "20250101000000", "20351231235959") != 0) break;
+            if (mbedtls_x509write_crt_set_basic_constraints(&crt, 0, -1) != 0) break;
+            if (mbedtls_x509write_crt_set_subject_key_identifier(&crt) != 0) break;
+            if (mbedtls_x509write_crt_set_authority_key_identifier(&crt) != 0) break;
+
+            unsigned char cert_pem[4096] = {};
+            unsigned char key_pem[4096] = {};
+            if (mbedtls_x509write_crt_pem(&crt, cert_pem, sizeof(cert_pem), rng_cb, this) != 0) break;
+            if (mbedtls_pk_write_key_pem(&tmp_key, key_pem, sizeof(key_pem)) != 0) break;
+
+            std::ofstream cf(cert_path, std::ios::binary | std::ios::trunc);
+            std::ofstream kf(key_path, std::ios::binary | std::ios::trunc);
+            if (!cf.is_open() || !kf.is_open()) break;
+            cf << reinterpret_cast<const char*>(cert_pem);
+            kf << reinterpret_cast<const char*>(key_pem);
+            cf.close();
+            kf.close();
+            ok = cf.good() && kf.good();
+        } while (false);
+
+        mbedtls_mpi_free(&serial);
+        mbedtls_x509write_crt_free(&crt);
+        mbedtls_pk_free(&tmp_key);
+        return ok;
+    }
+
+    bool init(const std::string& base_dir) {
+        const char* pers = "MinimalCefWorkspace_TLS";
+        if (mbedtls_ctr_drbg_seed(&ctr_drbg, mbedtls_entropy_func, &entropy,
+                                  reinterpret_cast<const unsigned char*>(pers), std::strlen(pers)) != 0) {
+            log_event("ERROR", "TLS: ctr_drbg_seed failed");
+            return false;
+        }
+
+        std::string cert_path = base_dir + "cert.pem";
+        std::string key_path = base_dir + "key.pem";
+        std::error_code ec;
+        if (!fs::exists(cert_path, ec) || !fs::exists(key_path, ec)) {
+            if (generate_self_signed(cert_path, key_path)) {
+                log_event("INFO", "TLS: generated self-signed ECDSA cert.pem & key.pem");
+            } else {
+                log_event("ERROR", "TLS: failed to generate self-signed certificate");
+                return false;
+            }
+        }
+
+        if (mbedtls_x509_crt_parse_file(&srvcert, cert_path.c_str()) != 0) {
+            log_event("ERROR", "TLS: failed to parse cert.pem");
+            return false;
+        }
+        if (mbedtls_pk_parse_keyfile(&pkey, key_path.c_str(), nullptr) != 0) {
+            log_event("ERROR", "TLS: failed to parse key.pem");
+            return false;
+        }
+        if (mbedtls_ssl_config_defaults(&conf, MBEDTLS_SSL_IS_SERVER,
+                                        MBEDTLS_SSL_TRANSPORT_STREAM, MBEDTLS_SSL_PRESET_DEFAULT) != 0) {
+            log_event("ERROR", "TLS: ssl_config_defaults failed");
+            return false;
+        }
+        mbedtls_ssl_conf_rng(&conf, rng_cb, this);
+        mbedtls_ssl_conf_ca_chain(&conf, srvcert.next, nullptr);
+        if (mbedtls_ssl_conf_own_cert(&conf, &srvcert, &pkey) != 0) {
+            log_event("ERROR", "TLS: ssl_conf_own_cert failed");
+            return false;
+        }
+        mbedtls_ssl_conf_min_version(&conf, MBEDTLS_SSL_MAJOR_VERSION_3, MBEDTLS_SSL_MINOR_VERSION_3);
+        ready = true;
+        return true;
+    }
+};
+
+static int tls_bio_send(void* ctx, const unsigned char* buf, size_t len) {
+    sock_t fd = *static_cast<sock_t*>(ctx);
+#ifdef _WIN32
+    int n = send(fd, reinterpret_cast<const char*>(buf), static_cast<int>(len), 0);
+#else
+    int n = static_cast<int>(send(fd, reinterpret_cast<const char*>(buf), len, MSG_NOSIGNAL));
+#endif
+    if (n < 0) return MBEDTLS_ERR_NET_SEND_FAILED;
+    return n;
+}
+
+static int tls_bio_recv(void* ctx, unsigned char* buf, size_t len) {
+    sock_t fd = *static_cast<sock_t*>(ctx);
+    int n = static_cast<int>(recv(fd, reinterpret_cast<char*>(buf), static_cast<int>(len), 0));
+    if (n < 0) return MBEDTLS_ERR_NET_RECV_FAILED;
+    if (n == 0) return MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY;
+    return n;
+}
+#else
+struct tls_server_ctx {
+    bool ready = false;
+};
+#endif
+
+static bool raw_send_all(sock_t fd, const char* data, size_t len) {
+    size_t sent = 0;
+    while (sent < len) {
+#ifdef _WIN32
+        int n = send(fd, data + sent, static_cast<int>(std::min<size_t>(len - sent, 65536)), 0);
+#else
+        int n = static_cast<int>(send(fd, data + sent, std::min<size_t>(len - sent, 65536), MSG_NOSIGNAL));
+#endif
+        if (n <= 0) return false;
+        sent += static_cast<size_t>(n);
+    }
+    return true;
+}
+
+static std::atomic<int> g_active_http_workers{0};
+
+static void handle_http_client(sock_t cli, std::string base_dir, std::shared_ptr<tls_server_ctx> tls_ctx) {
+    struct worker_guard {
+        sock_t s;
+        ~worker_guard() { CLOSE_SOCK(s); --g_active_http_workers; }
+    } guard{cli};
+
+#ifdef _WIN32
+    DWORD io_to = 10000;
+    setsockopt(cli, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&io_to), sizeof(io_to));
+    setsockopt(cli, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&io_to), sizeof(io_to));
+#else
+    timeval tv{10, 0};
+    setsockopt(cli, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(cli, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+#endif
+
+    bool using_tls = false;
+#ifdef USE_MBEDTLS
+    mbedtls_ssl_context ssl;
+    bool ssl_inited = false;
+    struct ssl_guard {
+        mbedtls_ssl_context* s;
+        bool* inited;
+        bool* active;
+        ~ssl_guard() {
+            if (*active) mbedtls_ssl_close_notify(s);
+            if (*inited) mbedtls_ssl_free(s);
+        }
+    } sguard{&ssl, &ssl_inited, &using_tls};
+
+    if (tls_ctx && tls_ctx->ready) {
+        char first_byte = 0;
+        int pn = static_cast<int>(recv(cli, &first_byte, 1, MSG_PEEK));
+        if (pn <= 0) return;
+
+        if (static_cast<unsigned char>(first_byte) == 0x16) {
+            mbedtls_ssl_init(&ssl);
+            ssl_inited = true;
+            if (mbedtls_ssl_setup(&ssl, &tls_ctx->conf) != 0) return;
+            mbedtls_ssl_set_bio(&ssl, &cli, tls_bio_send, tls_bio_recv, nullptr);
+            int hret = 0;
+            while ((hret = mbedtls_ssl_handshake(&ssl)) != 0) {
+                if (hret != MBEDTLS_ERR_SSL_WANT_READ && hret != MBEDTLS_ERR_SSL_WANT_WRITE) return;
+            }
+            using_tls = true;
+        } else {
+            // Plain HTTP request arriving on HTTPS-enabled port -> 301 redirect to https://
+            std::string preq;
+            char pbuf[4096];
+            size_t pe = std::string::npos;
+            while (pe == std::string::npos && preq.size() < 16384) {
+                int n = static_cast<int>(recv(cli, pbuf, sizeof(pbuf), 0));
+                if (n <= 0) break;
+                preq.append(pbuf, n);
+                pe = preq.find("\r\n\r\n");
+            }
+            std::string path = "/";
+            size_t sp1 = preq.find(' ');
+            if (sp1 != std::string::npos) {
+                size_t sp2 = preq.find(' ', sp1 + 1);
+                if (sp2 != std::string::npos && sp2 > sp1 + 1) path = preq.substr(sp1 + 1, sp2 - sp1 - 1);
+            }
+            std::string low = preq;
+            std::transform(low.begin(), low.end(), low.begin(),
+                           [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            std::string host;
+            size_t hpos = low.find("\r\nhost:");
+            if (hpos != std::string::npos) {
+                size_t hs = hpos + 7;
+                size_t he = preq.find("\r\n", hs);
+                host = trim_str(preq.substr(hs, he == std::string::npos ? std::string::npos : he - hs));
+            }
+            if (!host.empty()) {
+                std::string redir = "HTTP/1.1 301 Moved Permanently\r\nLocation: https://" + host + path +
+                                    "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                raw_send_all(cli, redir.data(), redir.size());
+            }
+            return;
+        }
+    }
+#endif
+
+    auto conn_read = [&](char* dst, size_t cap) -> int {
+#ifdef USE_MBEDTLS
+        if (using_tls) {
+            int r = 0;
+            do {
+                r = mbedtls_ssl_read(&ssl, reinterpret_cast<unsigned char*>(dst), cap);
+            } while (r == MBEDTLS_ERR_SSL_WANT_READ || r == MBEDTLS_ERR_SSL_WANT_WRITE);
+            return (r > 0) ? r : 0;
+        }
+#endif
+        int r = static_cast<int>(recv(cli, dst, static_cast<int>(cap), 0));
+        return (r > 0) ? r : 0;
+    };
+
+    auto conn_write_all = [&](const char* data, size_t len) -> bool {
+#ifdef USE_MBEDTLS
+        if (using_tls) {
+            size_t sent = 0;
+            while (sent < len) {
+                int w = mbedtls_ssl_write(&ssl, reinterpret_cast<const unsigned char*>(data + sent),
+                                          std::min<size_t>(len - sent, 16384));
+                if (w == MBEDTLS_ERR_SSL_WANT_READ || w == MBEDTLS_ERR_SSL_WANT_WRITE) continue;
+                if (w <= 0) return false;
+                sent += static_cast<size_t>(w);
+            }
+            return true;
+        }
+#endif
+        return raw_send_all(cli, data, len);
+    };
+
+    std::string req;
+    char buf[8192];
+    size_t hdr_end = std::string::npos;
+    while (hdr_end == std::string::npos) {
+        int n = conn_read(buf, sizeof(buf));
+        if (n <= 0) break;
+        req.append(buf, n);
+        hdr_end = req.find("\r\n\r\n");
+        if (req.size() > 65536) break;
+    }
+    if (req.empty()) return;
+
+    std::string hdrs;
+    if (hdr_end != std::string::npos) {
+        hdrs = req.substr(0, hdr_end);
+        std::string low = hdrs;
+        std::transform(low.begin(), low.end(), low.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        size_t cl_pos = low.find("content-length:");
+        if (cl_pos != std::string::npos) {
+            size_t clen = static_cast<size_t>(std::strtoull(hdrs.c_str() + cl_pos + 15, nullptr, 10));
+            if (clen <= 64u * 1024u * 1024u) {
+                req.reserve(hdr_end + 4 + clen);
+                while (req.size() - (hdr_end + 4) < clen) {
+                    int m = conn_read(buf, sizeof(buf));
+                    if (m <= 0) break;
+                    req.append(buf, m);
+                }
+            }
+        }
+    }
+
+    std::string cookie_tail = using_tls ? "; Path=/; HttpOnly; SameSite=Lax; Secure\r\n"
+                                        : "; Path=/; HttpOnly; SameSite=Lax\r\n";
+
+    std::string status = "200 OK", ctype = "text/html; charset=utf-8", extra_headers, body;
+    if (req.rfind("GET /api/auth", 0) == 0) {
+        ctype = "application/json; charset=utf-8";
+        bool authed = is_request_authed(hdrs);
+        std::string u;
+        bool enabled = false;
+        { std::lock_guard<std::mutex> lock(state_mtx); u = global_cfg.auth_user; enabled = !global_cfg.auth_pass.empty(); }
+        if (authed) {
+            body = std::string("{\"authenticated\":true,\"user\":\"") + escape_json(u) +
+                   "\",\"auth_enabled\":" + (enabled ? "true}" : "false}");
+        } else {
+            body = "{\"authenticated\":false,\"auth_enabled\":true}";
+        }
+    } else if (req.rfind("POST /api/login", 0) == 0 && hdr_end != std::string::npos) {
+        std::stringstream ss(req.substr(hdr_end + 4));
+        std::string line, u, p;
+        while (std::getline(ss, line)) {
+            while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
+            if (line.rfind("user=", 0) == 0) u = url_decode(line.substr(5));
+            else if (line.rfind("pass=", 0) == 0) p = url_decode(line.substr(5));
+        }
+        bool ok = false;
+        { std::lock_guard<std::mutex> lock(state_mtx); ok = global_cfg.auth_pass.empty() || (u == global_cfg.auth_user && p == global_cfg.auth_pass); }
+        ctype = "application/json; charset=utf-8";
+        if (ok) {
+            std::string tok = generate_session_token();
+            { std::lock_guard<std::mutex> lock(auth_mtx); active_sessions.insert(tok); }
+            extra_headers = "Set-Cookie: sid=" + tok + cookie_tail;
+            body = "{\"ok\":true}";
+            log_event("INFO", "Web login succeeded for user: " + u);
+        } else {
+            status = "401 Unauthorized";
+            body = "{\"ok\":false}";
+            log_event("WARN", "Web login failed for user: " + u);
+        }
+    } else if (req.rfind("POST /api/logout", 0) == 0) {
+        std::string sid = extract_session_cookie(hdrs);
+        if (!sid.empty()) { std::lock_guard<std::mutex> lock(auth_mtx); active_sessions.erase(sid); }
+        extra_headers = "Set-Cookie: sid=; Max-Age=0" + cookie_tail;
+        ctype = "application/json; charset=utf-8";
+        body = "{\"ok\":true}";
+        log_event("INFO", "Web session logged out");
+    } else if (req.rfind("GET /api/state", 0) == 0) {
+        ctype = "application/json; charset=utf-8";
+        std::lock_guard<std::mutex> lock(state_mtx);
+        sweep_expired_locked(base_dir);
+        body = serialize_state_json(global_cfg);
+    } else if (req.rfind("GET /api/files", 0) == 0) {
+        ctype = "application/json; charset=utf-8";
+        if (!is_request_authed(hdrs)) { status = "401 Unauthorized"; body = "{\"error\":\"unauthorized\"}"; }
+        else body = serialize_files_json(base_dir);
+    } else if (req.rfind("GET /api/update/status", 0) == 0) {
+        ctype = "application/json; charset=utf-8";
+        if (!is_request_authed(hdrs)) { status = "401 Unauthorized"; body = "{\"error\":\"unauthorized\"}"; }
+        else {
+            std::lock_guard<std::mutex> lock(state_mtx);
+            body = serialize_update_status_json();
+        }
+    } else if (req.rfind("POST /api/update/check", 0) == 0) {
+        ctype = "application/json; charset=utf-8";
+        if (!is_request_authed(hdrs)) { status = "401 Unauthorized"; body = "{\"error\":\"unauthorized\"}"; }
+        else {
+            std::string new_url;
+            if (hdr_end != std::string::npos) {
+                std::string pl = req.substr(hdr_end + 4);
+                if (pl.rfind("update_url=", 0) == 0) {
+                    new_url = trim_str(url_decode(pl.substr(11)));
+                }
+            }
+            {
+                std::lock_guard<std::mutex> lock(state_mtx);
+                if (!new_url.empty() && new_url != global_cfg.update_url) {
+                    global_cfg.update_url = new_url;
+                    save_config(base_dir, global_cfg);
+                }
+                g_upd.state = "checking";
+                g_upd.message = "Проверка обновлений...";
+                update_check_requested = true;
+            }
+            body = "{\"ok\":true}";
+        }
+    } else if (req.rfind("POST /api/update/install", 0) == 0) {
+        ctype = "application/json; charset=utf-8";
+        if (!is_request_authed(hdrs)) { status = "401 Unauthorized"; body = "{\"error\":\"unauthorized\"}"; }
+        else {
+            bool can_go = false;
+            {
+                std::lock_guard<std::mutex> lock(state_mtx);
+                if (!g_upd.download_url.empty() && g_upd.state != "downloading" && g_upd.state != "applying") {
+                    g_upd.state = "downloading";
+                    g_upd.message = "Скачивание новой версии...";
+                    update_install_requested = true;
+                    can_go = true;
+                }
+            }
+            if (can_go) body = "{\"ok\":true}";
+            else { status = "400 Bad Request"; body = "{\"ok\":false,\"error\":\"Нет готового обновления\"}"; }
+        }
+    } else if (req.rfind("POST /api/update/upload", 0) == 0 && hdr_end != std::string::npos) {
+        ctype = "application/json; charset=utf-8";
+        if (!is_request_authed(hdrs)) { status = "401 Unauthorized"; body = "{\"error\":\"unauthorized\"}"; }
+        else {
+            const auto* bin = reinterpret_cast<const unsigned char*>(req.data() + hdr_end + 4);
+            size_t blen = req.size() - (hdr_end + 4);
+            if (!is_valid_binary_payload(bin, blen)) {
+                status = "400 Bad Request";
+                body = "{\"ok\":false,\"error\":\"Некорректный исполняемый файл\"}";
+                log_event("WARN", "Rejected invalid manual update binary (" + std::to_string(blen) + " bytes)");
+            } else {
+#ifdef _WIN32
+                std::string staged = base_dir + "MinimalCefWorkspace.new.exe";
+#else
+                std::string staged = base_dir + "MinimalCefWorkspace.new";
+#endif
+                std::ofstream out(staged, std::ios::binary | std::ios::trunc);
+                out.write(reinterpret_cast<const char*>(bin), static_cast<std::streamsize>(blen));
+                out.close();
+                if (!out) {
+                    status = "500 Internal Server Error";
+                    body = "{\"ok\":false,\"error\":\"Не удалось записать файл на диск\"}";
+                } else {
+                    {
+                        std::lock_guard<std::mutex> lock(state_mtx);
+                        g_staged_update_path = staged;
+                        g_upd.state = "applying";
+                        g_upd.message = "Применение обновления...";
+                        update_apply_staged_requested = true;
+                    }
+                    log_event("INFO", "Manual update uploaded (" + std::to_string(blen) + " bytes), restarting...");
+                    body = "{\"ok\":true}";
+                }
+            }
+        }
+    } else if (req.rfind("POST /api/logs/clear", 0) == 0) {
+        ctype = "application/json; charset=utf-8";
+        if (!is_request_authed(hdrs)) { status = "401 Unauthorized"; body = "{\"error\":\"unauthorized\"}"; }
+        else { clear_log_file(base_dir); body = "{\"ok\":true}"; }
+    } else if (req.rfind("GET /api/logs", 0) == 0) {
+        if (!is_request_authed(hdrs)) {
+            status = "401 Unauthorized";
+            ctype = "application/json; charset=utf-8";
+            body = "{\"error\":\"unauthorized\"}";
+        } else {
+            std::string fl = req.substr(0, req.find("\r\n"));
+            bool dl = (fl.find("download=1") != std::string::npos);
+            ctype = "text/plain; charset=utf-8";
+            extra_headers = "Cache-Control: no-store\r\n";
+            if (dl) {
+                extra_headers += "Content-Disposition: attachment; filename=\"panel.log\"\r\n";
+                body = read_log_file(base_dir, 0);
+            } else {
+                body = read_log_file(base_dir, 65536);
+            }
+        }
+    } else if (req.rfind("POST /api/delete_file", 0) == 0 && hdr_end != std::string::npos) {
+        ctype = "application/json; charset=utf-8";
+        if (!is_request_authed(hdrs)) { status = "401 Unauthorized"; body = "{\"error\":\"unauthorized\"}"; }
+        else {
+            std::string pl = req.substr(hdr_end + 4), rel;
+            if (pl.rfind("path=", 0) == 0) {
+                rel = url_decode(pl.substr(5));
+                while (!rel.empty() && (rel.back() == '\r' || rel.back() == '\n')) rel.pop_back();
+            }
+            for (char& c : rel) if (c == '\\') c = '/';
+            bool del = false;
+            if (rel.rfind("uploads/", 0) == 0 && rel.find("..") == std::string::npos) {
+                std::error_code ec;
+                del = fs::remove(resolve_path(base_dir, rel), ec);
+                if (del) log_event("INFO", "Deleted file from server: " + rel);
+            }
+            body = std::string("{\"ok\":true,\"deleted\":") + (del ? "true}" : "false}");
+        }
+    } else if (req.rfind("POST /api/upload", 0) == 0 && hdr_end != std::string::npos) {
+        ctype = "application/json; charset=utf-8";
+        if (!is_request_authed(hdrs)) { status = "401 Unauthorized"; body = "{\"error\":\"unauthorized\"}"; }
+        else {
+            std::string fl = req.substr(0, req.find("\r\n")), fname = "upload.bin";
+            size_t npos = fl.find("name=");
+            if (npos != std::string::npos) {
+                size_t endp = fl.find_first_of(" &", npos + 5);
+                fname = sanitize_filename(base_dir, url_decode(fl.substr(npos + 5, endp - (npos + 5))));
+            }
+            std::error_code ec;
+            fs::create_directories(base_dir + "uploads", ec);
+            std::string rel = "uploads/" + fname;
+            size_t fbytes = req.size() - (hdr_end + 4);
+            std::ofstream out(base_dir + rel, std::ios::binary);
+            out.write(req.data() + hdr_end + 4, static_cast<std::streamsize>(fbytes));
+            out.close();
+            log_event("INFO", "Uploaded file: " + rel + " (" + std::to_string(fbytes) + " bytes)");
+            body = "{\"path\":\"" + escape_json(rel) + "\"}";
+        }
+    } else if (req.rfind("GET /media/", 0) == 0) {
+        std::string raw_path = req.substr(11, req.find(' ', 11) - 11);
+        size_t qpos = raw_path.find('?');
+        if (qpos != std::string::npos) raw_path = raw_path.substr(0, qpos);
+        std::string rel = url_decode(raw_path);
+        if (rel.find("..") != std::string::npos) { status = "403 Forbidden"; body = "Forbidden"; }
+        else {
+            std::ifstream in(resolve_path(base_dir, rel), std::ios::binary);
+            if (in.is_open()) {
+                std::ostringstream ss; ss << in.rdbuf(); body = ss.str();
+                ctype = guess_mime(rel);
+                extra_headers = "Cache-Control: no-store, no-cache, must-revalidate\r\nPragma: no-cache\r\n";
+            } else { status = "404 Not Found"; body = "Not Found"; }
+        }
+    } else if (req.rfind("POST /api/apply", 0) == 0 && hdr_end != std::string::npos) {
+        ctype = "application/json; charset=utf-8";
+        if (!is_request_authed(hdrs)) { status = "401 Unauthorized"; body = "{\"error\":\"unauthorized\"}"; }
+        else {
+            std::stringstream ss(req.substr(hdr_end + 4));
+            std::string line;
+            app_settings next_cfg;
+            { std::lock_guard<std::mutex> lock(state_mtx); next_cfg = global_cfg; next_cfg.items.clear(); }
+            while (std::getline(ss, line)) {
+                while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
+                size_t eq = line.find('=');
+                if (eq == std::string::npos) continue;
+                std::string k = line.substr(0, eq), v = line.substr(eq + 1);
+                if (k == "width") next_cfg.width = std::max(640, std::atoi(v.c_str()));
+                else if (k == "height") next_cfg.height = std::max(480, std::atoi(v.c_str()));
+                else if (k == "auto_size") next_cfg.auto_size = (std::atoi(v.c_str()) != 0);
+                else if (k == "background") next_cfg.background = trim_str(url_decode(v));
+                else if (k == "heartbeat_url") next_cfg.heartbeat_url = trim_str(url_decode(v));
+                else if (k == "heartbeat_sec") next_cfg.heartbeat_sec = std::clamp(std::atoi(v.c_str()), 0, 86400);
+                else if (k == "update_url") next_cfg.update_url = trim_str(url_decode(v));
+                else if (k == "item") {
+                    std::vector<std::string> pts;
+                    for (size_t st = 0;;) {
+                        size_t pos = v.find('|', st);
+                        if (pos == std::string::npos) { pts.push_back(v.substr(st)); break; }
+                        pts.push_back(v.substr(st, pos - st));
+                        st = pos + 1;
+                    }
+                    if (pts.size() >= 6) {
+                        item_spec it;
+                        it.type = pts[0];
+                        it.x = std::atoi(pts[1].c_str()); it.y = std::atoi(pts[2].c_str());
+                        it.w = std::max(16, std::atoi(pts[3].c_str())); it.h = std::max(16, std::atoi(pts[4].c_str()));
+                        it.target = trim_str(url_decode(pts[5]));
+                        if (pts.size() >= 7 && !pts[6].empty()) it.schedule_mode = pts[6];
+                        if (pts.size() >= 8) it.start_dt = url_decode(pts[7]);
+                        if (pts.size() >= 9) it.end_dt = url_decode(pts[8]);
+                        if (pts.size() >= 10) it.refresh_sec = std::max(0, std::atoi(pts[9].c_str()));
+                        if (pts.size() >= 11) it.z = std::atoi(pts[10].c_str());
+                        if (pts.size() >= 12) it.hidden = (std::atoi(pts[11].c_str()) != 0);
+                        next_cfg.items.push_back(it);
+                    }
+                }
+            }
+            size_t cnt = next_cfg.items.size();
+            {
+                std::lock_guard<std::mutex> lock(state_mtx);
+                if (next_cfg.auto_size && g_screen_w >= 640 && g_screen_h >= 480) {
+                    next_cfg.width = g_screen_w;
+                    next_cfg.height = g_screen_h;
+                }
+                bool hb_changed = (next_cfg.heartbeat_url != global_cfg.heartbeat_url ||
+                                   next_cfg.heartbeat_sec != global_cfg.heartbeat_sec);
+                global_cfg = next_cfg;
+                save_config(base_dir, global_cfg);
+                reload_requested = true;
+                if (hb_changed && !global_cfg.heartbeat_url.empty() && global_cfg.heartbeat_sec > 0)
+                    heartbeat_now_requested = true;
+            }
+            log_event("INFO", "Config applied via web UI (items=" + std::to_string(cnt) + ")");
+            body = "{\"ok\":true}";
+        }
+    } else if (req.rfind("POST /api/settings", 0) == 0 && hdr_end != std::string::npos) {
+        ctype = "application/json; charset=utf-8";
+        if (!is_request_authed(hdrs)) { status = "401 Unauthorized"; body = "{\"error\":\"unauthorized\"}"; }
+        else {
+            std::stringstream ss(req.substr(hdr_end + 4));
+            std::string line, new_u, new_p, new_hb_url, new_upd_url;
+            bool has_u = false, has_p = false, disable_auth = false;
+            bool has_hb_url = false, has_hb_sec = false, has_upd_url = false;
+            int new_hb_sec = 0;
+            while (std::getline(ss, line)) {
+                while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
+                size_t eq = line.find('=');
+                if (eq == std::string::npos) continue;
+                std::string k = line.substr(0, eq), v = line.substr(eq + 1);
+                if (k == "auth_user") { new_u = trim_str(url_decode(v)); has_u = true; }
+                else if (k == "auth_pass") { new_p = url_decode(v); has_p = true; }
+                else if (k == "disable_auth") { disable_auth = (std::atoi(v.c_str()) != 0); }
+                else if (k == "heartbeat_url") { new_hb_url = trim_str(url_decode(v)); has_hb_url = true; }
+                else if (k == "heartbeat_sec") { new_hb_sec = std::clamp(std::atoi(v.c_str()), 0, 86400); has_hb_sec = true; }
+                else if (k == "update_url") { new_upd_url = trim_str(url_decode(v)); has_upd_url = true; }
+            }
+            bool auth_changed = false;
+            std::string err_msg;
+            {
+                std::lock_guard<std::mutex> lock(state_mtx);
+                if (disable_auth) {
+                    if (!global_cfg.auth_pass.empty()) { global_cfg.auth_pass.clear(); auth_changed = true; }
+                    if (has_u && !new_u.empty()) global_cfg.auth_user = new_u;
+                } else {
+                    if (has_u) {
+                        if (new_u.empty()) err_msg = "Логин не может быть пустым";
+                        else if (new_u != global_cfg.auth_user) { global_cfg.auth_user = new_u; auth_changed = true; }
+                    }
+                    if (err_msg.empty()) {
+                        if (has_p && !new_p.empty()) { global_cfg.auth_pass = new_p; auth_changed = true; }
+                        else if (global_cfg.auth_pass.empty()) err_msg = "Введите пароль для включения авторизации";
+                    }
+                }
+                if (err_msg.empty()) {
+                    bool hb_changed = false;
+                    if (has_hb_url && new_hb_url != global_cfg.heartbeat_url) { global_cfg.heartbeat_url = new_hb_url; hb_changed = true; }
+                    if (has_hb_sec && new_hb_sec != global_cfg.heartbeat_sec) { global_cfg.heartbeat_sec = new_hb_sec; hb_changed = true; }
+                    if (has_upd_url) global_cfg.update_url = new_upd_url;
+                    save_config(base_dir, global_cfg);
+                    if (hb_changed && !global_cfg.heartbeat_url.empty() && global_cfg.heartbeat_sec > 0)
+                        heartbeat_now_requested = true;
+                }
+            }
+            if (!err_msg.empty()) {
+                status = "400 Bad Request";
+                body = "{\"ok\":false,\"error\":\"" + escape_json(err_msg) + "\"}";
+            } else {
+                if (auth_changed) {
+                    std::string cur_sid = extract_session_cookie(hdrs);
+                    std::string new_sid = cur_sid.empty() ? generate_session_token() : cur_sid;
+                    { std::lock_guard<std::mutex> lock(auth_mtx); active_sessions.clear(); active_sessions.insert(new_sid); }
+                    if (cur_sid.empty()) extra_headers = "Set-Cookie: sid=" + new_sid + cookie_tail;
+                    log_event("WARN", disable_auth ? "Auth disabled via web UI" : "Auth credentials updated via web UI");
+                } else {
+                    log_event("INFO", "Settings saved via web UI");
+                }
+                body = "{\"ok\":true}";
+            }
+        }
+    } else if (req.rfind("POST /api/reboot", 0) == 0) {
+        ctype = "application/json; charset=utf-8";
+        if (!is_request_authed(hdrs)) { status = "401 Unauthorized"; body = "{\"error\":\"unauthorized\"}"; }
+        else {
+            log_event("WARN", "PC reboot requested via web UI");
+            body = "{\"ok\":true}";
+            std::thread([]() {
+                std::this_thread::sleep_for(std::chrono::milliseconds(500));
+#ifdef _WIN32
+                std::system("shutdown /r /t 0 /f");
+#else
+                std::system("systemctl reboot || reboot");
+#endif
+            }).detach();
+        }
+    } else {
+        body = get_admin_html();
+    }
+
+    std::ostringstream resp;
+    resp << "HTTP/1.1 " << status << "\r\nContent-Type: " << ctype << "\r\n" << extra_headers
+         << "Content-Length: " << body.size() << "\r\nConnection: close\r\n\r\n";
+    std::string hdr_out = resp.str();
+    if (conn_write_all(hdr_out.data(), hdr_out.size()) && !body.empty()) {
+        conn_write_all(body.data(), body.size());
+    }
+}
+
 void http_server_loop(int port, std::string base_dir) {
 #ifdef _WIN32
     WSADATA wsa;
     WSAStartup(MAKEWORD(2, 2), &wsa);
+#else
+    std::signal(SIGPIPE, SIG_IGN);
 #endif
+    auto tls_ctx = std::make_shared<tls_server_ctx>();
+#ifdef USE_MBEDTLS
+    bool want_https = true;
+    { std::lock_guard<std::mutex> lock(state_mtx); want_https = global_cfg.https_enabled; }
+    if (want_https) {
+        if (!tls_ctx->init(base_dir)) {
+            log_event("WARN", "TLS init failed, falling back to plain HTTP");
+        }
+    } else {
+        log_event("INFO", "HTTPS disabled in config.ini (plain HTTP mode)");
+    }
+#else
+    log_event("WARN", "Built without USE_MBEDTLS (plain HTTP mode)");
+#endif
+
     sock_t srv = socket(AF_INET, SOCK_STREAM, 0);
     if (srv == INVALID_SOCK) { log_event("ERROR", "HTTP socket() failed"); return; }
     int opt = 1;
@@ -1512,413 +2217,25 @@ void http_server_loop(int port, std::string base_dir) {
         CLOSE_SOCK(srv);
         return;
     }
-    listen(srv, 16);
+    listen(srv, 32);
     g_srv_sock.store(srv);
-    log_event("INFO", "HTTP server listening on port " + std::to_string(port));
+    log_event("INFO", std::string(tls_ctx->ready ? "HTTPS (TLS 1.2 + HTTP->HTTPS redirect)" : "HTTP") +
+                      " server listening on port " + std::to_string(port));
 
     while (server_running) {
         sock_t cli = accept(srv, nullptr, nullptr);
         if (cli == INVALID_SOCK) continue;
-#ifdef _WIN32
-        DWORD rcv_to = 5000;
-        setsockopt(cli, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&rcv_to), sizeof(rcv_to));
-#else
-        timeval tv{5, 0};
-        setsockopt(cli, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-#endif
-        std::string req;
-        char buf[8192];
-        size_t hdr_end = std::string::npos;
-        while (hdr_end == std::string::npos) {
-            int n = recv(cli, buf, sizeof(buf), 0);
-            if (n <= 0) break;
-            req.append(buf, n);
-            hdr_end = req.find("\r\n\r\n");
-            if (req.size() > 65536) break;
+        if (g_active_http_workers.load() >= 32) {
+            CLOSE_SOCK(cli);
+            continue;
         }
-        std::string hdrs;
-        if (hdr_end != std::string::npos) {
-            hdrs = req.substr(0, hdr_end);
-            std::string low = hdrs;
-            std::transform(low.begin(), low.end(), low.begin(),
-                           [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-            size_t cl_pos = low.find("content-length:");
-            if (cl_pos != std::string::npos) {
-                size_t clen = static_cast<size_t>(std::strtoull(hdrs.c_str() + cl_pos + 15, nullptr, 10));
-                if (clen <= 64u * 1024u * 1024u) {
-                    req.reserve(hdr_end + 4 + clen);
-                    while (req.size() - (hdr_end + 4) < clen) {
-                        int m = recv(cli, buf, sizeof(buf), 0);
-                        if (m <= 0) break;
-                        req.append(buf, m);
-                    }
-                }
-            }
-        }
-
-        std::string status = "200 OK", ctype = "text/html; charset=utf-8", extra_headers, body;
-        if (req.rfind("GET /api/auth", 0) == 0) {
-            ctype = "application/json; charset=utf-8";
-            bool authed = is_request_authed(hdrs);
-            std::string u;
-            bool enabled = false;
-            { std::lock_guard<std::mutex> lock(state_mtx); u = global_cfg.auth_user; enabled = !global_cfg.auth_pass.empty(); }
-            if (authed) {
-                body = std::string("{\"authenticated\":true,\"user\":\"") + escape_json(u) +
-                       "\",\"auth_enabled\":" + (enabled ? "true}" : "false}");
-            } else {
-                body = "{\"authenticated\":false,\"auth_enabled\":true}";
-            }
-        } else if (req.rfind("POST /api/login", 0) == 0 && hdr_end != std::string::npos) {
-            std::stringstream ss(req.substr(hdr_end + 4));
-            std::string line, u, p;
-            while (std::getline(ss, line)) {
-                while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
-                if (line.rfind("user=", 0) == 0) u = url_decode(line.substr(5));
-                else if (line.rfind("pass=", 0) == 0) p = url_decode(line.substr(5));
-            }
-            bool ok = false;
-            { std::lock_guard<std::mutex> lock(state_mtx); ok = global_cfg.auth_pass.empty() || (u == global_cfg.auth_user && p == global_cfg.auth_pass); }
-            ctype = "application/json; charset=utf-8";
-            if (ok) {
-                std::string tok = generate_session_token();
-                { std::lock_guard<std::mutex> lock(auth_mtx); active_sessions.insert(tok); }
-                extra_headers = "Set-Cookie: sid=" + tok + "; Path=/; HttpOnly; SameSite=Lax\r\n";
-                body = "{\"ok\":true}";
-                log_event("INFO", "Web login succeeded for user: " + u);
-            } else {
-                status = "401 Unauthorized";
-                body = "{\"ok\":false}";
-                log_event("WARN", "Web login failed for user: " + u);
-            }
-        } else if (req.rfind("POST /api/logout", 0) == 0) {
-            std::string sid = extract_session_cookie(hdrs);
-            if (!sid.empty()) { std::lock_guard<std::mutex> lock(auth_mtx); active_sessions.erase(sid); }
-            extra_headers = "Set-Cookie: sid=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax\r\n";
-            ctype = "application/json; charset=utf-8";
-            body = "{\"ok\":true}";
-            log_event("INFO", "Web session logged out");
-        } else if (req.rfind("GET /api/state", 0) == 0) {
-            ctype = "application/json; charset=utf-8";
-            std::lock_guard<std::mutex> lock(state_mtx);
-            sweep_expired_locked(base_dir);
-            body = serialize_state_json(global_cfg);
-        } else if (req.rfind("GET /api/files", 0) == 0) {
-            ctype = "application/json; charset=utf-8";
-            if (!is_request_authed(hdrs)) { status = "401 Unauthorized"; body = "{\"error\":\"unauthorized\"}"; }
-            else body = serialize_files_json(base_dir);
-        } else if (req.rfind("GET /api/update/status", 0) == 0) {
-            ctype = "application/json; charset=utf-8";
-            if (!is_request_authed(hdrs)) { status = "401 Unauthorized"; body = "{\"error\":\"unauthorized\"}"; }
-            else {
-                std::lock_guard<std::mutex> lock(state_mtx);
-                body = serialize_update_status_json();
-            }
-        } else if (req.rfind("POST /api/update/check", 0) == 0) {
-            ctype = "application/json; charset=utf-8";
-            if (!is_request_authed(hdrs)) { status = "401 Unauthorized"; body = "{\"error\":\"unauthorized\"}"; }
-            else {
-                std::string new_url;
-                if (hdr_end != std::string::npos) {
-                    std::string pl = req.substr(hdr_end + 4);
-                    if (pl.rfind("update_url=", 0) == 0) {
-                        new_url = trim_str(url_decode(pl.substr(11)));
-                    }
-                }
-                {
-                    std::lock_guard<std::mutex> lock(state_mtx);
-                    if (!new_url.empty() && new_url != global_cfg.update_url) {
-                        global_cfg.update_url = new_url;
-                        save_config(base_dir, global_cfg);
-                    }
-                    g_upd.state = "checking";
-                    g_upd.message = "Проверка обновлений...";
-                    update_check_requested = true;
-                }
-                body = "{\"ok\":true}";
-            }
-        } else if (req.rfind("POST /api/update/install", 0) == 0) {
-            ctype = "application/json; charset=utf-8";
-            if (!is_request_authed(hdrs)) { status = "401 Unauthorized"; body = "{\"error\":\"unauthorized\"}"; }
-            else {
-                bool can_go = false;
-                {
-                    std::lock_guard<std::mutex> lock(state_mtx);
-                    if (!g_upd.download_url.empty() && g_upd.state != "downloading" && g_upd.state != "applying") {
-                        g_upd.state = "downloading";
-                        g_upd.message = "Скачивание новой версии...";
-                        update_install_requested = true;
-                        can_go = true;
-                    }
-                }
-                if (can_go) body = "{\"ok\":true}";
-                else { status = "400 Bad Request"; body = "{\"ok\":false,\"error\":\"Нет готового обновления\"}"; }
-            }
-        } else if (req.rfind("POST /api/update/upload", 0) == 0 && hdr_end != std::string::npos) {
-            ctype = "application/json; charset=utf-8";
-            if (!is_request_authed(hdrs)) { status = "401 Unauthorized"; body = "{\"error\":\"unauthorized\"}"; }
-            else {
-                const auto* bin = reinterpret_cast<const unsigned char*>(req.data() + hdr_end + 4);
-                size_t blen = req.size() - (hdr_end + 4);
-                if (!is_valid_binary_payload(bin, blen)) {
-                    status = "400 Bad Request";
-                    body = "{\"ok\":false,\"error\":\"Некорректный исполняемый файл\"}";
-                    log_event("WARN", "Rejected invalid manual update binary (" + std::to_string(blen) + " bytes)");
-                } else {
-#ifdef _WIN32
-                    std::string staged = base_dir + "MinimalCefWorkspace.new.exe";
-#else
-                    std::string staged = base_dir + "MinimalCefWorkspace.new";
-#endif
-                    std::ofstream out(staged, std::ios::binary | std::ios::trunc);
-                    out.write(reinterpret_cast<const char*>(bin), static_cast<std::streamsize>(blen));
-                    out.close();
-                    if (!out) {
-                        status = "500 Internal Server Error";
-                        body = "{\"ok\":false,\"error\":\"Не удалось записать файл на диск\"}";
-                    } else {
-                        {
-                            std::lock_guard<std::mutex> lock(state_mtx);
-                            g_staged_update_path = staged;
-                            g_upd.state = "applying";
-                            g_upd.message = "Применение обновления...";
-                            update_apply_staged_requested = true;
-                        }
-                        log_event("INFO", "Manual update uploaded (" + std::to_string(blen) + " bytes), restarting...");
-                        body = "{\"ok\":true}";
-                    }
-                }
-            }
-        } else if (req.rfind("POST /api/logs/clear", 0) == 0) {
-            ctype = "application/json; charset=utf-8";
-            if (!is_request_authed(hdrs)) { status = "401 Unauthorized"; body = "{\"error\":\"unauthorized\"}"; }
-            else { clear_log_file(base_dir); body = "{\"ok\":true}"; }
-        } else if (req.rfind("GET /api/logs", 0) == 0) {
-            if (!is_request_authed(hdrs)) {
-                status = "401 Unauthorized";
-                ctype = "application/json; charset=utf-8";
-                body = "{\"error\":\"unauthorized\"}";
-            } else {
-                std::string fl = req.substr(0, req.find("\r\n"));
-                bool dl = (fl.find("download=1") != std::string::npos);
-                ctype = "text/plain; charset=utf-8";
-                extra_headers = "Cache-Control: no-store\r\n";
-                if (dl) {
-                    extra_headers += "Content-Disposition: attachment; filename=\"panel.log\"\r\n";
-                    body = read_log_file(base_dir, 0);
-                } else {
-                    body = read_log_file(base_dir, 65536);
-                }
-            }
-        } else if (req.rfind("POST /api/delete_file", 0) == 0 && hdr_end != std::string::npos) {
-            ctype = "application/json; charset=utf-8";
-            if (!is_request_authed(hdrs)) { status = "401 Unauthorized"; body = "{\"error\":\"unauthorized\"}"; }
-            else {
-                std::string pl = req.substr(hdr_end + 4), rel;
-                if (pl.rfind("path=", 0) == 0) {
-                    rel = url_decode(pl.substr(5));
-                    while (!rel.empty() && (rel.back() == '\r' || rel.back() == '\n')) rel.pop_back();
-                }
-                for (char& c : rel) if (c == '\\') c = '/';
-                bool del = false;
-                if (rel.rfind("uploads/", 0) == 0 && rel.find("..") == std::string::npos) {
-                    std::error_code ec;
-                    del = fs::remove(resolve_path(base_dir, rel), ec);
-                    if (del) log_event("INFO", "Deleted file from server: " + rel);
-                }
-                body = std::string("{\"ok\":true,\"deleted\":") + (del ? "true}" : "false}");
-            }
-        } else if (req.rfind("POST /api/upload", 0) == 0 && hdr_end != std::string::npos) {
-            ctype = "application/json; charset=utf-8";
-            if (!is_request_authed(hdrs)) { status = "401 Unauthorized"; body = "{\"error\":\"unauthorized\"}"; }
-            else {
-                std::string fl = req.substr(0, req.find("\r\n")), fname = "upload.bin";
-                size_t npos = fl.find("name=");
-                if (npos != std::string::npos) {
-                    size_t endp = fl.find_first_of(" &", npos + 5);
-                    fname = sanitize_filename(base_dir, url_decode(fl.substr(npos + 5, endp - (npos + 5))));
-                }
-                std::error_code ec;
-                fs::create_directories(base_dir + "uploads", ec);
-                std::string rel = "uploads/" + fname;
-                size_t fbytes = req.size() - (hdr_end + 4);
-                std::ofstream out(base_dir + rel, std::ios::binary);
-                out.write(req.data() + hdr_end + 4, static_cast<std::streamsize>(fbytes));
-                out.close();
-                log_event("INFO", "Uploaded file: " + rel + " (" + std::to_string(fbytes) + " bytes)");
-                body = "{\"path\":\"" + escape_json(rel) + "\"}";
-            }
-        } else if (req.rfind("GET /media/", 0) == 0) {
-            std::string raw_path = req.substr(11, req.find(' ', 11) - 11);
-            size_t qpos = raw_path.find('?');
-            if (qpos != std::string::npos) raw_path = raw_path.substr(0, qpos);
-            std::string rel = url_decode(raw_path);
-            if (rel.find("..") != std::string::npos) { status = "403 Forbidden"; body = "Forbidden"; }
-            else {
-                std::ifstream in(resolve_path(base_dir, rel), std::ios::binary);
-                if (in.is_open()) {
-                    std::ostringstream ss; ss << in.rdbuf(); body = ss.str();
-                    ctype = guess_mime(rel);
-                    extra_headers = "Cache-Control: no-store, no-cache, must-revalidate\r\nPragma: no-cache\r\n";
-                } else { status = "404 Not Found"; body = "Not Found"; }
-            }
-        } else if (req.rfind("POST /api/apply", 0) == 0 && hdr_end != std::string::npos) {
-            ctype = "application/json; charset=utf-8";
-            if (!is_request_authed(hdrs)) { status = "401 Unauthorized"; body = "{\"error\":\"unauthorized\"}"; }
-            else {
-                std::stringstream ss(req.substr(hdr_end + 4));
-                std::string line;
-                app_settings next_cfg;
-                { std::lock_guard<std::mutex> lock(state_mtx); next_cfg = global_cfg; next_cfg.items.clear(); }
-                while (std::getline(ss, line)) {
-                    while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
-                    size_t eq = line.find('=');
-                    if (eq == std::string::npos) continue;
-                    std::string k = line.substr(0, eq), v = line.substr(eq + 1);
-                    if (k == "width") next_cfg.width = std::max(640, std::atoi(v.c_str()));
-                    else if (k == "height") next_cfg.height = std::max(480, std::atoi(v.c_str()));
-                    else if (k == "auto_size") next_cfg.auto_size = (std::atoi(v.c_str()) != 0);
-                    else if (k == "background") next_cfg.background = trim_str(url_decode(v));
-                    else if (k == "heartbeat_url") next_cfg.heartbeat_url = trim_str(url_decode(v));
-                    else if (k == "heartbeat_sec") next_cfg.heartbeat_sec = std::clamp(std::atoi(v.c_str()), 0, 86400);
-                    else if (k == "update_url") next_cfg.update_url = trim_str(url_decode(v));
-                    else if (k == "item") {
-                        std::vector<std::string> pts;
-                        for (size_t st = 0;;) {
-                            size_t pos = v.find('|', st);
-                            if (pos == std::string::npos) { pts.push_back(v.substr(st)); break; }
-                            pts.push_back(v.substr(st, pos - st));
-                            st = pos + 1;
-                        }
-                        if (pts.size() >= 6) {
-                            item_spec it;
-                            it.type = pts[0];
-                            it.x = std::atoi(pts[1].c_str()); it.y = std::atoi(pts[2].c_str());
-                            it.w = std::max(16, std::atoi(pts[3].c_str())); it.h = std::max(16, std::atoi(pts[4].c_str()));
-                            it.target = trim_str(url_decode(pts[5]));
-                            if (pts.size() >= 7 && !pts[6].empty()) it.schedule_mode = pts[6];
-                            if (pts.size() >= 8) it.start_dt = url_decode(pts[7]);
-                            if (pts.size() >= 9) it.end_dt = url_decode(pts[8]);
-                            if (pts.size() >= 10) it.refresh_sec = std::max(0, std::atoi(pts[9].c_str()));
-                            if (pts.size() >= 11) it.z = std::atoi(pts[10].c_str());
-                            if (pts.size() >= 12) it.hidden = (std::atoi(pts[11].c_str()) != 0);
-                            next_cfg.items.push_back(it);
-                        }
-                    }
-                }
-                size_t cnt = next_cfg.items.size();
-                {
-                    std::lock_guard<std::mutex> lock(state_mtx);
-                    if (next_cfg.auto_size && g_screen_w >= 640 && g_screen_h >= 480) {
-                        next_cfg.width = g_screen_w;
-                        next_cfg.height = g_screen_h;
-                    }
-                    bool hb_changed = (next_cfg.heartbeat_url != global_cfg.heartbeat_url ||
-                                       next_cfg.heartbeat_sec != global_cfg.heartbeat_sec);
-                    global_cfg = next_cfg;
-                    save_config(base_dir, global_cfg);
-                    reload_requested = true;
-                    if (hb_changed && !global_cfg.heartbeat_url.empty() && global_cfg.heartbeat_sec > 0)
-                        heartbeat_now_requested = true;
-                }
-                log_event("INFO", "Config applied via web UI (items=" + std::to_string(cnt) + ")");
-                body = "{\"ok\":true}";
-            }
-        } else if (req.rfind("POST /api/settings", 0) == 0 && hdr_end != std::string::npos) {
-            ctype = "application/json; charset=utf-8";
-            if (!is_request_authed(hdrs)) { status = "401 Unauthorized"; body = "{\"error\":\"unauthorized\"}"; }
-            else {
-                std::stringstream ss(req.substr(hdr_end + 4));
-                std::string line, new_u, new_p, new_hb_url, new_upd_url;
-                bool has_u = false, has_p = false, disable_auth = false;
-                bool has_hb_url = false, has_hb_sec = false, has_upd_url = false;
-                int new_hb_sec = 0;
-                while (std::getline(ss, line)) {
-                    while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
-                    size_t eq = line.find('=');
-                    if (eq == std::string::npos) continue;
-                    std::string k = line.substr(0, eq), v = line.substr(eq + 1);
-                    if (k == "auth_user") { new_u = trim_str(url_decode(v)); has_u = true; }
-                    else if (k == "auth_pass") { new_p = url_decode(v); has_p = true; }
-                    else if (k == "disable_auth") { disable_auth = (std::atoi(v.c_str()) != 0); }
-                    else if (k == "heartbeat_url") { new_hb_url = trim_str(url_decode(v)); has_hb_url = true; }
-                    else if (k == "heartbeat_sec") { new_hb_sec = std::clamp(std::atoi(v.c_str()), 0, 86400); has_hb_sec = true; }
-                    else if (k == "update_url") { new_upd_url = trim_str(url_decode(v)); has_upd_url = true; }
-                }
-                bool auth_changed = false;
-                std::string err_msg;
-                {
-                    std::lock_guard<std::mutex> lock(state_mtx);
-                    if (disable_auth) {
-                        if (!global_cfg.auth_pass.empty()) { global_cfg.auth_pass.clear(); auth_changed = true; }
-                        if (has_u && !new_u.empty()) global_cfg.auth_user = new_u;
-                    } else {
-                        if (has_u) {
-                            if (new_u.empty()) err_msg = "Логин не может быть пустым";
-                            else if (new_u != global_cfg.auth_user) { global_cfg.auth_user = new_u; auth_changed = true; }
-                        }
-                        if (err_msg.empty()) {
-                            if (has_p && !new_p.empty()) { global_cfg.auth_pass = new_p; auth_changed = true; }
-                            else if (global_cfg.auth_pass.empty()) err_msg = "Введите пароль для включения авторизации";
-                        }
-                    }
-                    if (err_msg.empty()) {
-                        bool hb_changed = false;
-                        if (has_hb_url && new_hb_url != global_cfg.heartbeat_url) { global_cfg.heartbeat_url = new_hb_url; hb_changed = true; }
-                        if (has_hb_sec && new_hb_sec != global_cfg.heartbeat_sec) { global_cfg.heartbeat_sec = new_hb_sec; hb_changed = true; }
-                        if (has_upd_url) global_cfg.update_url = new_upd_url;
-                        save_config(base_dir, global_cfg);
-                        if (hb_changed && !global_cfg.heartbeat_url.empty() && global_cfg.heartbeat_sec > 0)
-                            heartbeat_now_requested = true;
-                    }
-                }
-                if (!err_msg.empty()) {
-                    status = "400 Bad Request";
-                    body = "{\"ok\":false,\"error\":\"" + escape_json(err_msg) + "\"}";
-                } else {
-                    if (auth_changed) {
-                        std::string cur_sid = extract_session_cookie(hdrs);
-                        std::string new_sid = cur_sid.empty() ? generate_session_token() : cur_sid;
-                        { std::lock_guard<std::mutex> lock(auth_mtx); active_sessions.clear(); active_sessions.insert(new_sid); }
-                        if (cur_sid.empty()) extra_headers = "Set-Cookie: sid=" + new_sid + "; Path=/; HttpOnly; SameSite=Lax\r\n";
-                        log_event("WARN", disable_auth ? "Auth disabled via web UI" : "Auth credentials updated via web UI");
-                    } else {
-                        log_event("INFO", "Settings saved via web UI");
-                    }
-                    body = "{\"ok\":true}";
-                }
-            }
-        } else if (req.rfind("POST /api/reboot", 0) == 0) {
-            ctype = "application/json; charset=utf-8";
-            if (!is_request_authed(hdrs)) { status = "401 Unauthorized"; body = "{\"error\":\"unauthorized\"}"; }
-            else {
-                log_event("WARN", "PC reboot requested via web UI");
-                body = "{\"ok\":true}";
-                std::thread([]() {
-                    std::this_thread::sleep_for(std::chrono::milliseconds(500));
-#ifdef _WIN32
-                    std::system("shutdown /r /t 0 /f");
-#else
-                    std::system("systemctl reboot || reboot");
-#endif
-                }).detach();
-            }
-        } else {
-            body = get_admin_html();
-        }
-
-        std::ostringstream resp;
-        resp << "HTTP/1.1 " << status << "\r\nContent-Type: " << ctype << "\r\n" << extra_headers
-             << "Content-Length: " << body.size() << "\r\nConnection: close\r\n\r\n";
-        std::string hdr_out = resp.str();
-        send(cli, hdr_out.c_str(), static_cast<int>(hdr_out.size()), 0);
-        if (!body.empty()) send(cli, body.data(), static_cast<int>(body.size()), 0);
-        CLOSE_SOCK(cli);
+        ++g_active_http_workers;
+        std::thread(handle_http_client, cli, base_dir, tls_ctx).detach();
     }
 
     sock_t old_srv = g_srv_sock.exchange(INVALID_SOCK);
     if (old_srv != INVALID_SOCK) CLOSE_SOCK(old_srv);
-    log_event("INFO", "HTTP server stopped");
+    log_event("INFO", "Web server stopped");
 }
 
 class mem_fetch_client : public CefURLRequestClient {

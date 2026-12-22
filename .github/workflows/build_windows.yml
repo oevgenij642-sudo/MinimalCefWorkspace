@@ -32,16 +32,17 @@ jobs:
           $code = $code -replace '#define APP_VERSION "[^"]*"', "#define APP_VERSION `"$ver`""
           Set-Content -Path main.cpp -Value $code -Encoding UTF8 -NoNewline
 
-      - name: Cache CEF 109 and SDL2
+      - name: Cache CEF 109, SDL2 and mbedTLS
         id: cache-deps
         uses: actions/cache@v4
         with:
           path: |
             third_party/cef
             third_party/sdl2
-          key: win-deps-cef-${{ env.CEF_VERSION }}-sdl2-${{ env.SDL2_VERSION }}-v2
+            third_party/mbedtls
+          key: win-deps-cef-${{ env.CEF_VERSION }}-sdl2-${{ env.SDL2_VERSION }}-mbedtls-2.28-v3
 
-      - name: Download and extract CEF 109 & SDL2
+      - name: Download and extract CEF 109, SDL2 & mbedTLS
         if: steps.cache-deps.outputs.cache-hit != 'true'
         shell: pwsh
         run: |
@@ -68,14 +69,20 @@ jobs:
           if (Test-Path third_party/sdl2) { Remove-Item -Recurse -Force third_party/sdl2 }
           Move-Item -Path $sdlDir.FullName -Destination third_party/sdl2
 
+          if (Test-Path third_party/mbedtls) { Remove-Item -Recurse -Force third_party/mbedtls }
+          git clone --depth 1 --branch mbedtls-2.28 https://github.com/Mbed-TLS/mbedtls.git third_party/mbedtls
+
           Remove-Item -Recurse -Force deps_tmp
 
-      - name: Verify SDL2 headers and stb_image.h
+      - name: Verify headers and stb_image.h
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
           if (-not (Test-Path third_party/sdl2/include/SDL.h)) {
             throw "SDL.h not found at third_party/sdl2/include/SDL.h"
+          }
+          if (-not (Test-Path third_party/mbedtls/CMakeLists.txt)) {
+            throw "mbedTLS not found at third_party/mbedtls"
           }
           if (-not (Test-Path stb_image.h)) {
             curl.exe -fL --retry 5 -o stb_image.h "https://raw.githubusercontent.com/nothings/stb/master/stb_image.h"
@@ -114,7 +121,6 @@ jobs:
           Copy-Item -Path "third_party/cef/Resources/*" -Destination dist/ -Recurse -Force
           Copy-Item -Path "third_party/sdl2/lib/x64/SDL2.dll" -Destination dist/ -Force
 
-          # Bundle Desktop VC++ Runtime DLLs (avoiding OneCore/UWP for Win7 compatibility)
           $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
           $vsPath = & $vswhere -latest -property installationPath
           $crtDir = Get-ChildItem -Path "$vsPath\VC\Redist\MSVC" -Directory -Recurse -Filter "Microsoft.VC14*.CRT" |
