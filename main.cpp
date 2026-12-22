@@ -67,17 +67,6 @@ using sock_t = int;
 #include "include/cef_display_handler.h"
 #include "include/cef_request_handler.h"
 #include "include/cef_urlrequest.h"
-#ifdef USE_MBEDTLS
-#include "mbedtls/ssl.h"
-#include "mbedtls/entropy.h"
-#include "mbedtls/ctr_drbg.h"
-#include "mbedtls/x509_crt.h"
-#include "mbedtls/pk.h"
-#include "mbedtls/ecp.h"
-#include "mbedtls/bignum.h"
-#include "mbedtls/error.h"
-#include "mbedtls/net_sockets.h"
-#endif
 #include "include/wrapper/cef_helpers.h"
 
 namespace fs = std::filesystem;
@@ -104,7 +93,6 @@ struct app_settings {
     std::string heartbeat_url;
     int heartbeat_sec = 60;
     std::string update_url;
-    bool https_enabled = true;
     std::vector<item_spec> items;
 };
 
@@ -682,8 +670,7 @@ void save_config(const std::string& base_dir, const app_settings& cfg) {
         << "\nauth_user=" << cfg.auth_user << "\nauth_pass=" << cfg.auth_pass
         << "\nsoftware_render=" << (cfg.software_render ? 1 : 0)
         << "\nheartbeat_url=" << cfg.heartbeat_url << "\nheartbeat_sec=" << cfg.heartbeat_sec
-        << "\nupdate_url=" << cfg.update_url
-        << "\nhttps_enabled=" << (cfg.https_enabled ? 1 : 0) << "\n";
+        << "\nupdate_url=" << cfg.update_url << "\n";
     for (const auto& it : cfg.items) {
         out << "item=" << it.type << "|" << it.x << "|" << it.y << "|" << it.w << "|" << it.h
             << "|" << it.target << "|" << (it.schedule_mode.empty() ? "always" : it.schedule_mode)
@@ -735,7 +722,6 @@ app_settings load_config(const std::string& base_dir) {
         else if (key == "heartbeat_url") cfg.heartbeat_url = trim_str(val);
         else if (key == "heartbeat_sec") cfg.heartbeat_sec = std::clamp(std::atoi(val.c_str()), 0, 86400);
         else if (key == "update_url") cfg.update_url = trim_str(val);
-        else if (key == "https_enabled") cfg.https_enabled = (std::atoi(val.c_str()) != 0);
         else if (key == "item") {
             std::vector<std::string> pts;
             for (size_t start = 0;;) {
@@ -1506,154 +1492,6 @@ check_auth();load_state();
     return html;
 }
 
-#ifdef USE_MBEDTLS
-struct tls_server_ctx {
-    mbedtls_entropy_context entropy;
-    mbedtls_ctr_drbg_context ctr_drbg;
-    mbedtls_x509_crt srvcert;
-    mbedtls_pk_context pkey;
-    mbedtls_ssl_config conf;
-    std::mutex rng_mtx;
-    bool ready = false;
-
-    tls_server_ctx() {
-        mbedtls_entropy_init(&entropy);
-        mbedtls_ctr_drbg_init(&ctr_drbg);
-        mbedtls_x509_crt_init(&srvcert);
-        mbedtls_pk_init(&pkey);
-        mbedtls_ssl_config_init(&conf);
-    }
-
-    ~tls_server_ctx() {
-        mbedtls_ssl_config_free(&conf);
-        mbedtls_pk_free(&pkey);
-        mbedtls_x509_crt_free(&srvcert);
-        mbedtls_ctr_drbg_free(&ctr_drbg);
-        mbedtls_entropy_free(&entropy);
-    }
-
-    static int rng_cb(void* ctx, unsigned char* out, size_t len) {
-        auto* self = static_cast<tls_server_ctx*>(ctx);
-        std::lock_guard<std::mutex> lock(self->rng_mtx);
-        return mbedtls_ctr_drbg_random(&self->ctr_drbg, out, len);
-    }
-
-    bool generate_self_signed(const std::string& cert_path, const std::string& key_path) {
-        mbedtls_pk_context tmp_key;
-        mbedtls_x509write_cert crt;
-        mbedtls_mpi serial;
-        mbedtls_pk_init(&tmp_key);
-        mbedtls_x509write_crt_init(&crt);
-        mbedtls_mpi_init(&serial);
-
-        bool ok = false;
-        do {
-            if (mbedtls_pk_setup(&tmp_key, mbedtls_pk_info_from_type(MBEDTLS_PK_ECKEY)) != 0) break;
-            if (mbedtls_ecp_gen_key(MBEDTLS_ECP_DP_SECP256R1, mbedtls_pk_ec(tmp_key), rng_cb, this) != 0) break;
-
-            mbedtls_x509write_crt_set_version(&crt, MBEDTLS_X509_CRT_VERSION_3);
-            mbedtls_x509write_crt_set_md_alg(&crt, MBEDTLS_MD_SHA256);
-            mbedtls_x509write_crt_set_subject_key(&crt, &tmp_key);
-            mbedtls_x509write_crt_set_issuer_key(&crt, &tmp_key);
-            if (mbedtls_x509write_crt_set_subject_name(&crt, "CN=MinimalCefWorkspace,O=FTL,C=RU") != 0) break;
-            if (mbedtls_x509write_crt_set_issuer_name(&crt, "CN=MinimalCefWorkspace,O=FTL,C=RU") != 0) break;
-            if (mbedtls_mpi_read_string(&serial, 10, "1") != 0) break;
-            if (mbedtls_x509write_crt_set_serial(&crt, &serial) != 0) break;
-            if (mbedtls_x509write_crt_set_validity(&crt, "20250101000000", "20351231235959") != 0) break;
-            if (mbedtls_x509write_crt_set_basic_constraints(&crt, 0, -1) != 0) break;
-            if (mbedtls_x509write_crt_set_subject_key_identifier(&crt) != 0) break;
-            if (mbedtls_x509write_crt_set_authority_key_identifier(&crt) != 0) break;
-
-            unsigned char cert_pem[4096] = {};
-            unsigned char key_pem[4096] = {};
-            if (mbedtls_x509write_crt_pem(&crt, cert_pem, sizeof(cert_pem), rng_cb, this) != 0) break;
-            if (mbedtls_pk_write_key_pem(&tmp_key, key_pem, sizeof(key_pem)) != 0) break;
-
-            std::ofstream cf(cert_path, std::ios::binary | std::ios::trunc);
-            std::ofstream kf(key_path, std::ios::binary | std::ios::trunc);
-            if (!cf.is_open() || !kf.is_open()) break;
-            cf << reinterpret_cast<const char*>(cert_pem);
-            kf << reinterpret_cast<const char*>(key_pem);
-            cf.close();
-            kf.close();
-            ok = cf.good() && kf.good();
-        } while (false);
-
-        mbedtls_mpi_free(&serial);
-        mbedtls_x509write_crt_free(&crt);
-        mbedtls_pk_free(&tmp_key);
-        return ok;
-    }
-
-    bool init(const std::string& base_dir) {
-        const char* pers = "MinimalCefWorkspace_TLS";
-        if (mbedtls_ctr_drbg_seed(&ctr_drbg, mbedtls_entropy_func, &entropy,
-                                  reinterpret_cast<const unsigned char*>(pers), std::strlen(pers)) != 0) {
-            log_event("ERROR", "TLS: ctr_drbg_seed failed");
-            return false;
-        }
-
-        std::string cert_path = base_dir + "cert.pem";
-        std::string key_path = base_dir + "key.pem";
-        std::error_code ec;
-        if (!fs::exists(cert_path, ec) || !fs::exists(key_path, ec)) {
-            if (generate_self_signed(cert_path, key_path)) {
-                log_event("INFO", "TLS: generated self-signed ECDSA cert.pem & key.pem");
-            } else {
-                log_event("ERROR", "TLS: failed to generate self-signed certificate");
-                return false;
-            }
-        }
-
-        if (mbedtls_x509_crt_parse_file(&srvcert, cert_path.c_str()) != 0) {
-            log_event("ERROR", "TLS: failed to parse cert.pem");
-            return false;
-        }
-        if (mbedtls_pk_parse_keyfile(&pkey, key_path.c_str(), nullptr) != 0) {
-            log_event("ERROR", "TLS: failed to parse key.pem");
-            return false;
-        }
-        if (mbedtls_ssl_config_defaults(&conf, MBEDTLS_SSL_IS_SERVER,
-                                        MBEDTLS_SSL_TRANSPORT_STREAM, MBEDTLS_SSL_PRESET_DEFAULT) != 0) {
-            log_event("ERROR", "TLS: ssl_config_defaults failed");
-            return false;
-        }
-        mbedtls_ssl_conf_rng(&conf, rng_cb, this);
-        mbedtls_ssl_conf_ca_chain(&conf, srvcert.next, nullptr);
-        if (mbedtls_ssl_conf_own_cert(&conf, &srvcert, &pkey) != 0) {
-            log_event("ERROR", "TLS: ssl_conf_own_cert failed");
-            return false;
-        }
-        mbedtls_ssl_conf_min_version(&conf, MBEDTLS_SSL_MAJOR_VERSION_3, MBEDTLS_SSL_MINOR_VERSION_3);
-        ready = true;
-        return true;
-    }
-};
-
-static int tls_bio_send(void* ctx, const unsigned char* buf, size_t len) {
-    sock_t fd = *static_cast<sock_t*>(ctx);
-#ifdef _WIN32
-    int n = send(fd, reinterpret_cast<const char*>(buf), static_cast<int>(len), 0);
-#else
-    int n = static_cast<int>(send(fd, reinterpret_cast<const char*>(buf), len, MSG_NOSIGNAL));
-#endif
-    if (n < 0) return MBEDTLS_ERR_NET_SEND_FAILED;
-    return n;
-}
-
-static int tls_bio_recv(void* ctx, unsigned char* buf, size_t len) {
-    sock_t fd = *static_cast<sock_t*>(ctx);
-    int n = static_cast<int>(recv(fd, reinterpret_cast<char*>(buf), static_cast<int>(len), 0));
-    if (n < 0) return MBEDTLS_ERR_NET_RECV_FAILED;
-    if (n == 0) return MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY;
-    return n;
-}
-#else
-struct tls_server_ctx {
-    bool ready = false;
-};
-#endif
-
 static bool raw_send_all(sock_t fd, const char* data, size_t len) {
     size_t sent = 0;
     while (sent < len) {
@@ -1670,7 +1508,7 @@ static bool raw_send_all(sock_t fd, const char* data, size_t len) {
 
 static std::atomic<int> g_active_http_workers{0};
 
-static void handle_http_client(sock_t cli, std::string base_dir, std::shared_ptr<tls_server_ctx> tls_ctx) {
+static void handle_http_client(sock_t cli, std::string base_dir) {
     struct worker_guard {
         sock_t s;
         ~worker_guard() { CLOSE_SOCK(s); --g_active_http_workers; }
@@ -1686,108 +1524,11 @@ static void handle_http_client(sock_t cli, std::string base_dir, std::shared_ptr
     setsockopt(cli, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 #endif
 
-    bool using_tls = false;
-#ifdef USE_MBEDTLS
-    mbedtls_ssl_context ssl;
-    bool ssl_inited = false;
-    struct ssl_guard {
-        mbedtls_ssl_context* s;
-        bool* inited;
-        bool* active;
-        ~ssl_guard() {
-            if (*active) mbedtls_ssl_close_notify(s);
-            if (*inited) mbedtls_ssl_free(s);
-        }
-    } sguard{&ssl, &ssl_inited, &using_tls};
-
-    if (tls_ctx && tls_ctx->ready) {
-        char first_byte = 0;
-        int pn = static_cast<int>(recv(cli, &first_byte, 1, MSG_PEEK));
-        if (pn <= 0) return;
-
-        if (static_cast<unsigned char>(first_byte) == 0x16) {
-            mbedtls_ssl_init(&ssl);
-            ssl_inited = true;
-            if (mbedtls_ssl_setup(&ssl, &tls_ctx->conf) != 0) return;
-            mbedtls_ssl_set_bio(&ssl, &cli, tls_bio_send, tls_bio_recv, nullptr);
-            int hret = 0;
-            while ((hret = mbedtls_ssl_handshake(&ssl)) != 0) {
-                if (hret != MBEDTLS_ERR_SSL_WANT_READ && hret != MBEDTLS_ERR_SSL_WANT_WRITE) return;
-            }
-            using_tls = true;
-        } else {
-            // Plain HTTP request arriving on HTTPS-enabled port -> 301 redirect to https://
-            std::string preq;
-            char pbuf[4096];
-            size_t pe = std::string::npos;
-            while (pe == std::string::npos && preq.size() < 16384) {
-                int n = static_cast<int>(recv(cli, pbuf, sizeof(pbuf), 0));
-                if (n <= 0) break;
-                preq.append(pbuf, n);
-                pe = preq.find("\r\n\r\n");
-            }
-            std::string path = "/";
-            size_t sp1 = preq.find(' ');
-            if (sp1 != std::string::npos) {
-                size_t sp2 = preq.find(' ', sp1 + 1);
-                if (sp2 != std::string::npos && sp2 > sp1 + 1) path = preq.substr(sp1 + 1, sp2 - sp1 - 1);
-            }
-            std::string low = preq;
-            std::transform(low.begin(), low.end(), low.begin(),
-                           [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-            std::string host;
-            size_t hpos = low.find("\r\nhost:");
-            if (hpos != std::string::npos) {
-                size_t hs = hpos + 7;
-                size_t he = preq.find("\r\n", hs);
-                host = trim_str(preq.substr(hs, he == std::string::npos ? std::string::npos : he - hs));
-            }
-            if (!host.empty()) {
-                std::string redir = "HTTP/1.1 301 Moved Permanently\r\nLocation: https://" + host + path +
-                                    "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-                raw_send_all(cli, redir.data(), redir.size());
-            }
-            return;
-        }
-    }
-#endif
-
-    auto conn_read = [&](char* dst, size_t cap) -> int {
-#ifdef USE_MBEDTLS
-        if (using_tls) {
-            int r = 0;
-            do {
-                r = mbedtls_ssl_read(&ssl, reinterpret_cast<unsigned char*>(dst), cap);
-            } while (r == MBEDTLS_ERR_SSL_WANT_READ || r == MBEDTLS_ERR_SSL_WANT_WRITE);
-            return (r > 0) ? r : 0;
-        }
-#endif
-        int r = static_cast<int>(recv(cli, dst, static_cast<int>(cap), 0));
-        return (r > 0) ? r : 0;
-    };
-
-    auto conn_write_all = [&](const char* data, size_t len) -> bool {
-#ifdef USE_MBEDTLS
-        if (using_tls) {
-            size_t sent = 0;
-            while (sent < len) {
-                int w = mbedtls_ssl_write(&ssl, reinterpret_cast<const unsigned char*>(data + sent),
-                                          std::min<size_t>(len - sent, 16384));
-                if (w == MBEDTLS_ERR_SSL_WANT_READ || w == MBEDTLS_ERR_SSL_WANT_WRITE) continue;
-                if (w <= 0) return false;
-                sent += static_cast<size_t>(w);
-            }
-            return true;
-        }
-#endif
-        return raw_send_all(cli, data, len);
-    };
-
     std::string req;
     char buf[8192];
     size_t hdr_end = std::string::npos;
     while (hdr_end == std::string::npos) {
-        int n = conn_read(buf, sizeof(buf));
+        int n = static_cast<int>(recv(cli, buf, sizeof(buf), 0));
         if (n <= 0) break;
         req.append(buf, n);
         hdr_end = req.find("\r\n\r\n");
@@ -1807,7 +1548,7 @@ static void handle_http_client(sock_t cli, std::string base_dir, std::shared_ptr
             if (clen <= 64u * 1024u * 1024u) {
                 req.reserve(hdr_end + 4 + clen);
                 while (req.size() - (hdr_end + 4) < clen) {
-                    int m = conn_read(buf, sizeof(buf));
+                    int m = static_cast<int>(recv(cli, buf, sizeof(buf), 0));
                     if (m <= 0) break;
                     req.append(buf, m);
                 }
@@ -1815,8 +1556,7 @@ static void handle_http_client(sock_t cli, std::string base_dir, std::shared_ptr
         }
     }
 
-    std::string cookie_tail = using_tls ? "; Path=/; HttpOnly; SameSite=Lax; Secure\r\n"
-                                        : "; Path=/; HttpOnly; SameSite=Lax\r\n";
+    const std::string cookie_tail = "; Path=/; HttpOnly; SameSite=Lax\r\n";
 
     std::string status = "200 OK", ctype = "text/html; charset=utf-8", extra_headers, body;
     if (req.rfind("GET /api/auth", 0) == 0) {
@@ -2173,8 +1913,8 @@ static void handle_http_client(sock_t cli, std::string base_dir, std::shared_ptr
     resp << "HTTP/1.1 " << status << "\r\nContent-Type: " << ctype << "\r\n" << extra_headers
          << "Content-Length: " << body.size() << "\r\nConnection: close\r\n\r\n";
     std::string hdr_out = resp.str();
-    if (conn_write_all(hdr_out.data(), hdr_out.size()) && !body.empty()) {
-        conn_write_all(body.data(), body.size());
+    if (raw_send_all(cli, hdr_out.data(), hdr_out.size()) && !body.empty()) {
+        raw_send_all(cli, body.data(), body.size());
     }
 }
 
@@ -2185,21 +1925,6 @@ void http_server_loop(int port, std::string base_dir) {
 #else
     std::signal(SIGPIPE, SIG_IGN);
 #endif
-    auto tls_ctx = std::make_shared<tls_server_ctx>();
-#ifdef USE_MBEDTLS
-    bool want_https = true;
-    { std::lock_guard<std::mutex> lock(state_mtx); want_https = global_cfg.https_enabled; }
-    if (want_https) {
-        if (!tls_ctx->init(base_dir)) {
-            log_event("WARN", "TLS init failed, falling back to plain HTTP");
-        }
-    } else {
-        log_event("INFO", "HTTPS disabled in config.ini (plain HTTP mode)");
-    }
-#else
-    log_event("WARN", "Built without USE_MBEDTLS (plain HTTP mode)");
-#endif
-
     sock_t srv = socket(AF_INET, SOCK_STREAM, 0);
     if (srv == INVALID_SOCK) { log_event("ERROR", "HTTP socket() failed"); return; }
     int opt = 1;
@@ -2219,8 +1944,7 @@ void http_server_loop(int port, std::string base_dir) {
     }
     listen(srv, 32);
     g_srv_sock.store(srv);
-    log_event("INFO", std::string(tls_ctx->ready ? "HTTPS (TLS 1.2 + HTTP->HTTPS redirect)" : "HTTP") +
-                      " server listening on port " + std::to_string(port));
+    log_event("INFO", "HTTP server listening on port " + std::to_string(port));
 
     while (server_running) {
         sock_t cli = accept(srv, nullptr, nullptr);
@@ -2230,12 +1954,12 @@ void http_server_loop(int port, std::string base_dir) {
             continue;
         }
         ++g_active_http_workers;
-        std::thread(handle_http_client, cli, base_dir, tls_ctx).detach();
+        std::thread(handle_http_client, cli, base_dir).detach();
     }
 
     sock_t old_srv = g_srv_sock.exchange(INVALID_SOCK);
     if (old_srv != INVALID_SOCK) CLOSE_SOCK(old_srv);
-    log_event("INFO", "Web server stopped");
+    log_event("INFO", "HTTP server stopped");
 }
 
 class mem_fetch_client : public CefURLRequestClient {

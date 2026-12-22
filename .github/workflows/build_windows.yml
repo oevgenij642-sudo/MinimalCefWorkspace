@@ -32,17 +32,16 @@ jobs:
           $code = $code -replace '#define APP_VERSION "[^"]*"', "#define APP_VERSION `"$ver`""
           Set-Content -Path main.cpp -Value $code -Encoding UTF8 -NoNewline
 
-      - name: Cache CEF 109, SDL2 and mbedTLS
+      - name: Cache CEF 109 and SDL2
         id: cache-deps
         uses: actions/cache@v4
         with:
           path: |
             third_party/cef
             third_party/sdl2
-            third_party/mbedtls
-          key: win-deps-cef-${{ env.CEF_VERSION }}-sdl2-${{ env.SDL2_VERSION }}-mbedtls-2.28.10-v4
+          key: win-deps-cef-${{ env.CEF_VERSION }}-sdl2-${{ env.SDL2_VERSION }}-v2
 
-      - name: Download and extract CEF 109, SDL2 & mbedTLS
+      - name: Download and extract CEF 109 & SDL2
         if: steps.cache-deps.outputs.cache-hit != 'true'
         shell: pwsh
         run: |
@@ -69,20 +68,14 @@ jobs:
           if (Test-Path third_party/sdl2) { Remove-Item -Recurse -Force third_party/sdl2 }
           Move-Item -Path $sdlDir.FullName -Destination third_party/sdl2
 
-          if (Test-Path third_party/mbedtls) { Remove-Item -Recurse -Force third_party/mbedtls }
-          git clone --depth 1 --branch mbedtls-2.28.10 https://github.com/Mbed-TLS/mbedtls.git third_party/mbedtls
-
           Remove-Item -Recurse -Force deps_tmp
 
-      - name: Verify headers and stb_image.h
+      - name: Verify SDL2 headers and stb_image.h
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
           if (-not (Test-Path third_party/sdl2/include/SDL.h)) {
             throw "SDL.h not found at third_party/sdl2/include/SDL.h"
-          }
-          if (-not (Test-Path third_party/mbedtls/CMakeLists.txt)) {
-            throw "mbedTLS not found at third_party/mbedtls"
           }
           if (-not (Test-Path stb_image.h)) {
             curl.exe -fL --retry 5 -o stb_image.h "https://raw.githubusercontent.com/nothings/stb/master/stb_image.h"
@@ -99,7 +92,6 @@ jobs:
             -DSDL2_DIR="$sdlRoot" `
             -DSDL2_ROOT="$sdlRoot" `
             -DSDL2_INCLUDE_DIR="$sdlRoot/include" `
-            -DCMAKE_POLICY_VERSION_MINIMUM=3.5 `
             -DCMAKE_CXX_FLAGS="/D_WIN32_WINNT=0x0601 /DWINVER=0x0601 /DNTDDI_VERSION=0x06010000"
 
       - name: Build Release
