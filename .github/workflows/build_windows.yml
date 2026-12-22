@@ -37,16 +37,16 @@ jobs:
         uses: actions/cache@v4
         with:
           path: |
-            deps/cef
-            deps/SDL2
-          key: win-deps-cef-${{ env.CEF_VERSION }}-sdl2-${{ env.SDL2_VERSION }}-v1
+            third_party/cef
+            third_party/sdl2
+          key: win-deps-cef-${{ env.CEF_VERSION }}-sdl2-${{ env.SDL2_VERSION }}-v2
 
       - name: Download and extract CEF 109 & SDL2
         if: steps.cache-deps.outputs.cache-hit != 'true'
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          New-Item -ItemType Directory -Force -Path deps, deps_tmp | Out-Null
+          New-Item -ItemType Directory -Force -Path third_party, deps_tmp | Out-Null
 
           $cefEncoded = $env:CEF_VERSION.Replace("+", "%2B")
           $cefUrl = "https://cef-builds.spotifycdn.com/cef_binary_${cefEncoded}_windows64_minimal.tar.bz2"
@@ -56,7 +56,8 @@ jobs:
           7z x deps_tmp/cef.tar -odeps_tmp -y | Out-Null
           $cefDir = Get-ChildItem -Path deps_tmp -Directory -Filter "cef_binary_*" | Select-Object -First 1
           if (-not $cefDir) { throw "CEF directory not found after extraction" }
-          Move-Item -Path $cefDir.FullName -Destination deps/cef
+          if (Test-Path third_party/cef) { Remove-Item -Recurse -Force third_party/cef }
+          Move-Item -Path $cefDir.FullName -Destination third_party/cef
 
           $sdlUrl = "https://github.com/libsdl-org/SDL/releases/download/release-$($env:SDL2_VERSION)/SDL2-devel-$($env:SDL2_VERSION)-VC.zip"
           Write-Host "Downloading SDL2: $sdlUrl"
@@ -64,14 +65,18 @@ jobs:
           7z x deps_tmp/sdl2.zip -odeps_tmp -y | Out-Null
           $sdlDir = Get-ChildItem -Path deps_tmp -Directory -Filter "SDL2-*" | Select-Object -First 1
           if (-not $sdlDir) { throw "SDL2 directory not found after extraction" }
-          Move-Item -Path $sdlDir.FullName -Destination deps/SDL2
+          if (Test-Path third_party/sdl2) { Remove-Item -Recurse -Force third_party/sdl2 }
+          Move-Item -Path $sdlDir.FullName -Destination third_party/sdl2
 
           Remove-Item -Recurse -Force deps_tmp
 
-      - name: Ensure stb_image.h exists
+      - name: Verify SDL2 headers and stb_image.h
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
+          if (-not (Test-Path third_party/sdl2/include/SDL.h)) {
+            throw "SDL.h not found at third_party/sdl2/include/SDL.h"
+          }
           if (-not (Test-Path stb_image.h)) {
             curl.exe -fL --retry 5 -o stb_image.h "https://raw.githubusercontent.com/nothings/stb/master/stb_image.h"
           }
@@ -80,12 +85,13 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          $cefRoot = (Resolve-Path deps/cef).Path.Replace("\", "/")
-          $sdlRoot = (Resolve-Path deps/SDL2).Path.Replace("\", "/")
+          $cefRoot = (Resolve-Path third_party/cef).Path.Replace("\", "/")
+          $sdlRoot = (Resolve-Path third_party/sdl2).Path.Replace("\", "/")
           cmake -B build_win -G "Visual Studio 17 2022" -A x64 `
             -DCEF_ROOT="$cefRoot" `
             -DSDL2_DIR="$sdlRoot" `
             -DSDL2_ROOT="$sdlRoot" `
+            -DSDL2_INCLUDE_DIR="$sdlRoot/include" `
             -DCMAKE_CXX_FLAGS="/D_WIN32_WINNT=0x0601 /DWINVER=0x0601 /DNTDDI_VERSION=0x06010000"
 
       - name: Build Release
@@ -104,9 +110,9 @@ jobs:
           if (-not $exePath) { throw "MinimalCefWorkspace.exe not found in build_win" }
           Copy-Item -Path $exePath.FullName -Destination dist/ -Force
 
-          Copy-Item -Path "deps/cef/Release/*" -Destination dist/ -Recurse -Force -Exclude "*.lib"
-          Copy-Item -Path "deps/cef/Resources/*" -Destination dist/ -Recurse -Force
-          Copy-Item -Path "deps/SDL2/lib/x64/SDL2.dll" -Destination dist/ -Force
+          Copy-Item -Path "third_party/cef/Release/*" -Destination dist/ -Recurse -Force -Exclude "*.lib"
+          Copy-Item -Path "third_party/cef/Resources/*" -Destination dist/ -Recurse -Force
+          Copy-Item -Path "third_party/sdl2/lib/x64/SDL2.dll" -Destination dist/ -Force
 
           # Bundle Desktop VC++ Runtime DLLs (avoiding OneCore/UWP for Win7 compatibility)
           $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
