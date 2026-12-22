@@ -938,7 +938,7 @@ function update_lib_badge(){const c=state.items.filter(x=>x.hidden).length,e=doc
 function update_hotkey_bar(){
   const bar=document.getElementById('hotkey-bar');if(!bar)return;
   if(selected_idx>=0&&state.items[selected_idx]&&!state.items[selected_idx].hidden){
-    bar.innerHTML=`Выбран <b>#${selected_idx+1}</b> · <b>Del</b>: скрыть · <b>Shift+Del</b>: удалить · <b>Enter</b>: свойства · <b>←↑↓→</b>: сдвиг (+Shift ×10) · <b>[ / ]</b>: слой · <b>Ctrl+S</b>: сохранить`;
+    bar.innerHTML=`Выбран <b>#${selected_idx+1}</b> · <b>Del</b>: удалить с сервера · <b>Shift+Del</b>: скрыть · <b>Enter</b>: свойства · <b>←↑↓→</b>: сдвиг (+Shift ×10) · <b>[ / ]</b>: слой · <b>Ctrl+S</b>: сохранить`;
   }else{
     bar.innerHTML=`Клик по блоку — выбрать · <b>Ctrl+V</b>: вставить картинку из буфера · <b>Ctrl+S</b>: сохранить · <b>Esc</b>: закрыть`;
   }
@@ -1080,7 +1080,7 @@ function render_stage(){
       const ifr=document.createElement('iframe');ifr.src=it.type==='file'?media_url(it.target,true):it.target;
       ifr.setAttribute('allowfullscreen','');ifr.setAttribute('allow','fullscreen; autoplay');el.appendChild(ifr);
     }
-    const ov=document.createElement('div');ov.className='overlay';ov.title='Клик — выбрать (Del скрыть, Shift+Del удалить); двойной клик — настройки';
+    const ov=document.createElement('div');ov.className='overlay';ov.title='Клик — выбрать (Del удалить с сервера, Shift+Del скрыть); двойной клик — настройки';
     const start_drag=(e,rsz)=>{
       if(!edit_mode||e.button!==0)return;e.stopPropagation();select_item(i);
       const sX=e.clientX,sY=e.clientY,ox=it.x,oy=it.y,ow=it.w,oh=it.h;let dr=false;
@@ -1443,8 +1443,8 @@ window.addEventListener('keydown',e=>{
   const i=selected_idx,it=state.items[i];
   if(e.key==='Delete'||e.key==='Backspace'){
     e.preventDefault();
-    if(e.shiftKey)delete_item(i);
-    else hide_item(i);
+    if(e.shiftKey)hide_item(i);
+    else delete_item(i);
   }else if(e.key==='Enter'){
     e.preventDefault();open_item_modal(i);
   }else if(e.key==='ArrowLeft'||e.key==='ArrowRight'||e.key==='ArrowUp'||e.key==='ArrowDown'){
